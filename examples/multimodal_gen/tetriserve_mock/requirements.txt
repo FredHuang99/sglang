@@ -1,0 +1,4 @@
+# CPU scheduler dependency; no Torch/CUDA/model download is required.
+networkx>=3.2,<4
+# Optional: omit this line when CSV summaries are sufficient.
+openpyxl>=3.1,<4

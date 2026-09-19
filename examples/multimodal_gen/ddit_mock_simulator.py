@@ -215,6 +215,15 @@ class SimRequest:
     times: dict[str, float] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class DiTStepExecution:
+    step: int
+    node_id: int
+    ranks: tuple[int, ...]
+    start_time: float
+    end_time: float
+
+
 @dataclass
 class NodeState:
     node_id: int
@@ -284,7 +293,7 @@ class DDiTMockSimulator:
         self.rank_switch_records: list[dict[str, Any]] = []
         self.op_trace_records: list[dict[str, Any]] = []
         self.completed: set[str] = set()
-        self.dit_step_pending: set[str] = set()
+        self.dit_step_pending: dict[str, DiTStepExecution] = {}
         for req in self.requests:
             self._push_event(req.arrival_time, "arrival", req.request_id)
 
@@ -446,15 +455,39 @@ class DDiTMockSimulator:
         )
 
     def _assign_ranks(self, req: SimRequest, new_ranks: tuple[int, ...], now: float, reason: str) -> None:
+        execution = self.dit_step_pending.get(req.request_id)
+        if execution is not None:
+            raise RuntimeError(
+                f"Cannot assign ranks during an executing DiT step: "
+                f"request={req.request_id}, step={execution.step}, time={now}, "
+                f"current_ranks={req.ranks}, executing_ranks={execution.ranks}, "
+                f"requested_ranks={new_ranks}, end_time={execution.end_time}"
+            )
         node = self._node(req.node_id)
         old_ranks = req.ranks
         old_set = set(old_ranks)
         new_set = set(new_ranks)
+        # Validate the whole assignment before releasing or claiming any ranks.
+        if not new_ranks or len(new_set) != len(new_ranks) or not new_set <= set(node.ranks):
+            raise RuntimeError(
+                f"Invalid node-local rank assignment: request={req.request_id}, "
+                f"node={node.node_id}, time={now}, requested_ranks={new_ranks}"
+            )
+        if set(node.owned_ranks(req.request_id)) != old_set:
+            raise RuntimeError(
+                f"Rank ownership mismatch before assignment: request={req.request_id}, "
+                f"step={req.cur_step}, time={now}, current_ranks={old_ranks}, "
+                f"owned_ranks={node.owned_ranks(req.request_id)}"
+            )
+        for rank in new_set:
+            if node.owners[rank] not in (None, req.request_id):
+                raise RuntimeError(
+                    f"Cannot assign rank {rank} to {req.request_id} at time={now}: "
+                    f"already owned by {node.owners[rank]}"
+                )
         for rank in old_set - new_set:
             node.owners[rank] = None
         for rank in new_set - old_set:
-            if node.owners[rank] not in (None, req.request_id):
-                raise RuntimeError(f"Rank {rank} is already owned by {node.owners[rank]}")
             node.owners[rank] = req.request_id
         req.ranks = tuple(sorted(new_ranks))
         req.last_scheduled_step = req.cur_step
@@ -544,7 +577,11 @@ class DDiTMockSimulator:
         while True:
             best: tuple[float, int, str, SimRequest, list[int]] | None = None
             for req in self.requests:
-                if req.phase != "dit":
+                if (
+                    req.phase != "dit"
+                    or req.request_id in self.dit_step_pending
+                    or req.cur_step >= req.total_steps
+                ):
                     continue
                 node = self._node(req.node_id)
                 free = node.free_ranks(te_resource_mode=self.config.te_resource_mode)
@@ -586,28 +623,57 @@ class DDiTMockSimulator:
             if req.cur_step >= req.total_steps:
                 continue
             duration = self.profile.per_step_time(req.resolution, len(req.ranks))
-            step = req.cur_step
-            self.dit_step_pending.add(req.request_id)
+            execution = DiTStepExecution(
+                step=req.cur_step,
+                node_id=self._node(req.node_id).node_id,
+                ranks=req.ranks,
+                start_time=now,
+                end_time=now + duration,
+            )
+            self.dit_step_pending[req.request_id] = execution
             self.op_trace_records.append(
                 {
-                    "time": now,
+                    "time": execution.start_time,
                     "event": "dit_step_start",
                     "request_id": req.request_id,
                     "resolution": req.resolution,
-                    "node_id": req.node_id,
-                    "step": step,
-                    "ranks": list(req.ranks),
-                    "k": len(req.ranks),
+                    "node_id": execution.node_id,
+                    "step": execution.step,
+                    "ranks": list(execution.ranks),
+                    "k": len(execution.ranks),
                     "duration_s": duration,
                 }
             )
-            self._push_event(now + duration, "dit_step_done", req.request_id)
+            self._push_event(execution.end_time, "dit_step_done", req.request_id)
             changed = True
         return changed
 
     def _dit_step_done(self, now: float, req: SimRequest) -> None:
-        self.dit_step_pending.discard(req.request_id)
-        step = req.cur_step
+        execution = self.dit_step_pending.get(req.request_id)
+        if execution is None:
+            raise RuntimeError(
+                f"DiT completion without an executing step: request={req.request_id}, "
+                f"step={req.cur_step}, time={now}, phase={req.phase}"
+            )
+        node = self._node(execution.node_id)
+        owned_ranks = node.owned_ranks(req.request_id)
+        if (
+            req.phase != "dit"
+            or req.node_id != execution.node_id
+            or req.cur_step != execution.step
+            or req.cur_step >= req.total_steps
+            or req.ranks != execution.ranks
+            or set(owned_ranks) != set(execution.ranks)
+            # The event loop coalesces completion times within floating-point tolerance.
+            or not math.isclose(now, execution.end_time, rel_tol=0, abs_tol=1e-9)
+        ):
+            raise RuntimeError(
+                f"DiT completion does not match its execution snapshot: "
+                f"request={req.request_id}, time={now}, execution={execution}, "
+                f"phase={req.phase}, node={req.node_id}, step={req.cur_step}, "
+                f"current_ranks={req.ranks}, owned_ranks={owned_ranks}"
+            )
+        del self.dit_step_pending[req.request_id]
         req.cur_step += 1
         self.op_trace_records.append(
             {
@@ -615,11 +681,11 @@ class DDiTMockSimulator:
                 "event": "dit_step_done",
                 "request_id": req.request_id,
                 "resolution": req.resolution,
-                "node_id": req.node_id,
-                "step": step,
+                "node_id": execution.node_id,
+                "step": execution.step,
                 "cur_step": req.cur_step,
-                "ranks": list(req.ranks),
-                "k": len(req.ranks),
+                "ranks": list(execution.ranks),
+                "k": len(execution.ranks),
             }
         )
         if req.cur_step >= req.total_steps:
@@ -773,6 +839,8 @@ class DDiTMockSimulator:
                 "te_resource_mode": self.config.te_resource_mode,
             }
         )
+        if self.config.policy in ("hungry_first", "wsjf_scale_up"):
+            summary["dit_resize_semantics"] = "step_boundary"
         return {
             "lifecycle": lifecycle,
             "rank_switch": self.rank_switch_records,

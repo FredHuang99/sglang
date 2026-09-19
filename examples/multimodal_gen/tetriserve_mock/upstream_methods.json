@@ -1,0 +1,22 @@
+{
+  "upstream_commit": "414ec2956c09466ccd7842fda9851511462bd42a",
+  "method_sha256": {
+    "get_optimal_shape": "fea8bf8e1734d5dd44fb442586b87044a1faef0deb944dfb821fc58f59528c76",
+    "get_optimal_shape_python": "3baf4decc74cc480bdf97d23795a6e61ecde1d1b4ce3fcafe2f8bdebdd52d6ff",
+    "_get_time_per_step": "c3f6f6da7e011c37b56c8852746f3991c55cb7e95b17aea5ab018edbbceb1edb",
+    "get_split_batch_time": "1ce8d339efa1ef15386ca2a9b74f6454206a158acd6c527093185ce029a70cd8",
+    "update_scheduled_request": "150dcfe130985608737bb6e46bae2b9f87941d5e929f4f68995f5bcdd0be0881",
+    "_filter_and_prepare_requests": "c1d389166ae102874384cf8a9acbd74ff7fa9079b2803b47a4b67c0b7af6e274",
+    "_group_requests_by_sequence_length": "002f86810131691fc8046711f853810d561f482f478f213132b3201e7b91b97e",
+    "_compute_optimal_shapes": "f0485ed6094e1f565b3c735269fe0d20747c465e9a3e5db69356062505d53117",
+    "_calculate_round_duration": "c18251f07487618ea5b90f8566e7dd66af78cf401b082ece72dd5b9ba0486b9f",
+    "_scale_up_ranks_to_fill_bubble": "342a804e758ac4bf943e168c42a9f12a5019f19ac6f81b0f2f7cf60b01368ec6",
+    "_assign_ranks_to_combos": "0d89336a76f181893bf131f8956255b93f0c42bb5a2fe34970c64e0644e80289",
+    "_adjust_steps_for_synchronization": "1b9876c2fa42fa3221aec09dda9eeba9db47ee7aba26f246c6bf21b801e4864a",
+    "_get_step_granularity": "1f7f2a7130bee5b7544d111c731317a4cc5be034bbc5669b5c297f6871dfb176",
+    "_build_schedule_DAG": "7990a11115837d974ba54761c9b50942a18693a52c65b5a1273caaf339fafc2b",
+    "dyn_slo_schedule_global": "c2a3ae9fe92c05b6f7f66f757213a6d698c7d6b2ac55562f10ee10be8de4e4d0",
+    "_dynamic_programming_combo_search": "225d2468d2f4c01f73e16d12d88ca710b21e98e1ab4eab54ab261d5a5e660cd4",
+    "_combo_search_with_algorithm_selection": "b4bfb4cbe7eeb6704fb9dc4a0addc083f74c0e57ac083e273c7476f8ab264e72"
+  }
+}
