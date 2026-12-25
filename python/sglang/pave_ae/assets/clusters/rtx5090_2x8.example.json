@@ -35,6 +35,6 @@
  "agent_log_dir": "/pave/work/agent",
  "gpu_sample_ms": 0,
  "kill_grace_s": 2.0,
- "ready_timeout_s": 1800,
+ "ready_timeout_s": 900,
  "prompt_seed": 0
 }

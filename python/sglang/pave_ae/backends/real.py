@@ -278,7 +278,7 @@ class RealBackend(Backend):
             await self._wait_http(w)
             w.ready_info = {"t": time.time()}
         else:
-            w.ready_info = await asyncio.wait_for(asyncio.shield(w.ready), float(self.cfg.get("ready_timeout_s", 1800)))
+            w.ready_info = await self._wait_ready(w)
             w.data = w.ready_info["data"]
         rec = {"worker": w.id, "node": w.node, "template": w.raw["template"], "gpus": w.raw["gpu_ids"], "t_request": t_req,
                "t_spawn": rep["spawn_t"], "waited_for_gpus_s": rep.get("waited_for_gpus_s"), "binding": rep.get("binding"),
@@ -288,13 +288,39 @@ class RealBackend(Backend):
         self._log(kind="worker_ready", **rec)
         return rec
 
+    async def _dead_error(self, w: WorkerHandle, info: dict, what: str) -> RuntimeError:
+        try:
+            t = (await self.agent(w.node).call("tail", id=w.id))["text"]
+        except Exception as exc:                            # agent gone too
+            t = f"<no log: {exc!r}>"
+        tail = "\n".join(t.splitlines()[-40:])
+        self._log(kind="worker_died", worker=w.id, node=w.node, exit_code=info.get("exit_code"), log=info.get("log"))
+        return RuntimeError(f"{what} {w.id} on {w.node} exited with {info.get('exit_code')} before it was ready; "
+                            f"log {info.get('log')} ends with:\n{tail}")
+
+    async def _wait_ready(self, w: WorkerHandle) -> dict:
+        """Wait for a diffusion worker's ready message; fail fast (with its log tail) if its process exits."""
+        deadline = time.time() + float(self.cfg.get("ready_timeout_s", 1800))
+        while True:
+            try:
+                return await asyncio.wait_for(asyncio.shield(w.ready), 5.0)
+            except asyncio.TimeoutError:
+                pass
+            info = (await self.agent(w.node).call("status"))["procs"].get(w.id)
+            if info is not None and not info["alive"]:
+                raise await self._dead_error(w, info, "diffusion worker")
+            if time.time() > deadline:
+                raise TimeoutError(f"diffusion worker {w.id} on {w.node} alive but sent no ready message in "
+                                   f"{self.cfg.get('ready_timeout_s', 1800)} s (cannot reach the orchestrator at "
+                                   f"{self.cfg['orchestrator_host']}:{self.cfg.get('orchestrator_port', 7200)}?); log {info and info['log']}")
+
     async def _wait_http(self, w: WorkerHandle):
         deadline = time.time() + float(self.cfg.get("ready_timeout_s", 1800))
         while time.time() < deadline:
             st = await self.agent(w.node).call("status")
             info = st["procs"].get(w.id)
             if info is not None and not info["alive"]:
-                raise RuntimeError(f"PE server {w.id} exited with {info['exit_code']}; log {info['log']}")
+                raise await self._dead_error(w, info, "PE server")
             try:
                 async with self.http.get(w.url + "/health", timeout=2) as r:
                     if r.status == 200:

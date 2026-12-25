@@ -193,6 +193,20 @@ class Agent:
                               "exit_code": v.get("exit_code"), "log": v["log"]} for k, v in self.procs.items()},
                 "gpu_owner": self.gpu_owner}
 
+    async def tail(self, m):
+        """Last bytes of a worker's log (to put the cause of a failed start into the orchestrator's error)."""
+        info = self.procs.get(m["id"])
+        path = info["log"] if info else os.path.join(self.a.log_dir, f"{m['id']}.log")
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - int(m.get("bytes", 6000))))
+                text = f.read().decode(errors="replace")
+        except OSError as exc:
+            text = f"<cannot read {path}: {exc}>"
+        return {"text": text, "log": path}
+
     async def gpu_sampler_start(self, m):
         await self.gpu_sampler_stop({})
         path = m["path"]
