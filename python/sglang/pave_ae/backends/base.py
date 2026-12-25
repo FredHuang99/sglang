@@ -50,6 +50,9 @@ class Backend:
     def busy(self) -> bool:
         return False
 
+    def check(self) -> None:
+        """Raise if something the backend runs in the background has failed."""
+
     async def stop_all(self) -> None:
         """Stop everything still running at the end of a run."""
 

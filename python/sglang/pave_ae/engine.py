@@ -211,6 +211,7 @@ class LiveEngine(OsdiSimulator):
         clock = self.backend.clock
         while True:
             await clock.settle()
+            self.backend.check()
             now = clock.now_tick()
             while self.events and self.events[0][0] <= now:
                 tick = max(self.events[0][0], self.clock_tick)

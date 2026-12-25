@@ -84,6 +84,27 @@ from sglang.srt.utils.common import get_compiler_backend
 logger = init_logger(__name__)
 
 
+_PAVE_SCHEDULER_FIELDS = ("_step_index", "lower_order_nums", "this_order", "model_outputs", "timestep_list", "last_sample")
+
+
+def _pave_to(value, device):
+    if torch.is_tensor(value):
+        return value.detach().to(device)
+    if isinstance(value, list):
+        return [_pave_to(v, device) for v in value]
+    return value
+
+
+def pave_export_scheduler_state(scheduler) -> dict:
+    """Multistep solver history needed to continue denoising on another worker (PAVE step-boundary migration)."""
+    return {k: _pave_to(getattr(scheduler, k), "cpu") for k in _PAVE_SCHEDULER_FIELDS if hasattr(scheduler, k)}
+
+
+def pave_restore_scheduler_state(scheduler, state: dict, device) -> None:
+    for k, v in state.items():
+        setattr(scheduler, k, _pave_to(v, device))
+
+
 class DenoisingStage(PipelineStage):
     """
     Stage for running the denoising loop in diffusion pipelines.
@@ -1019,6 +1040,16 @@ class DenoisingStage(PipelineStage):
         self.scheduler.set_begin_index(0)
         timesteps_cpu = timesteps.cpu()
         num_timesteps = timesteps_cpu.shape[0]
+        # PAVE: start at a denoising step other than 0 (migrated request) and stop at a step boundary on request.
+        # batch.extra["pave"] = {"start_step": k, "scheduler_state": {...} | None, "on_step": callable(i) -> bool}
+        pave = batch.extra.get("pave") if batch.extra else None
+        pave_start, pave_stop = 0, None
+        if pave is not None:
+            pave_start = int(pave.get("start_step", 0))
+            if pave.get("scheduler_state") is not None:
+                pave_restore_scheduler_state(self.scheduler, pave["scheduler_state"], latents.device)
+            elif pave_start:
+                raise ValueError("resuming at a nonzero step needs the solver state")
         with torch.autocast(
             device_type=current_platform.device_type,
             dtype=target_dtype,
@@ -1026,6 +1057,8 @@ class DenoisingStage(PipelineStage):
         ):
             with self.progress_bar(total=num_inference_steps) as progress_bar:
                 for i, t_host in enumerate(timesteps_cpu):
+                    if i < pave_start:
+                        continue
                     with StageProfiler(
                         f"denoising_step_{i}",
                         logger=logger,
@@ -1125,7 +1158,19 @@ class DenoisingStage(PipelineStage):
                         if not is_warmup:
                             self.step_profile()
 
+                    if pave is not None and pave.get("on_step") is not None and pave["on_step"](i):
+                        pave_stop = i + 1
+                        break
+
         denoising_end_time = time.time()
+
+        if pave_stop is not None and pave_stop < num_timesteps:
+            if get_sp_world_size() > 1:
+                raise NotImplementedError("PAVE step-boundary pause is implemented for single-GPU DiT workers")
+            pave["paused_at"] = pave_stop
+            pave["latents"] = latents.detach()
+            pave["scheduler_state_out"] = pave_export_scheduler_state(self.scheduler)
+            return batch
 
         if num_timesteps > 0 and not is_warmup:
             self.log_info(

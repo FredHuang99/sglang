@@ -84,6 +84,25 @@ def make_backend(kind: str, clock, cluster: dict | None, run_dir: Path, pipeline
     raise ValueError(kind)
 
 
+_LOOP = None
+
+
+def persistent_loop():
+    """One event loop for all real-backend runs of this process (worker sockets outlive a run)."""
+    global _LOOP
+    if _LOOP is None:
+        _LOOP = asyncio.new_event_loop()
+        asyncio.set_event_loop(_LOOP)
+    return _LOOP
+
+
+def shutdown_workers():
+    if _LOOP is None:
+        return
+    from .backends.real import RealBackend
+    _LOOP.run_until_complete(RealBackend.shutdown_all())
+
+
 def make_clock(kind: str):
     if kind == "real":
         return RealClock()
@@ -129,7 +148,7 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
         if clock_kind == "virtual":
             result = run_virtual(go)
         else:
-            result = asyncio.run(go(make_clock(clock_kind)))
+            result = persistent_loop().run_until_complete(go(make_clock(clock_kind)))
     except Exception as exc:  # keep partial results of a failed run
         error = "".join(traceback.format_exception(exc))
         eng = holder.get("engine")
@@ -182,6 +201,14 @@ def cmd_matrix(a):
     cluster = json.loads(Path(a.cluster).read_text()) if a.cluster else None
     todo = [r for r in rows if (not a.pipelines or r["pipeline"] in a.pipelines) and (not a.policies or r["policy"] in a.policies)]
     print(f"{len(todo)} runs", flush=True)
+    try:
+        _matrix_loop(a, todo, cluster)
+    finally:
+        if a.backend == "real" and not a.keep_workers:
+            shutdown_workers()
+
+
+def _matrix_loop(a, todo, cluster):
     for r in todo:
         t0 = time.time()
         try:
@@ -228,6 +255,7 @@ def main(argv=None):
         p.add_argument("--out", required=True)
         p.add_argument("--force", action="store_true")
         p.add_argument("--no-events", action="store_true")
+        p.add_argument("--keep-workers", action="store_true", help="real backend: leave workers running at the end")
     mx = sub.choices["matrix"]
     mx.add_argument("--plan", required=True)
     mx.add_argument("--pipelines", nargs="*")
@@ -240,7 +268,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "one":
         cluster = json.loads(Path(a.cluster).read_text()) if a.cluster else None
-        summ = run_one(a.pipeline, a.policy, a.rate, a.seed, Path(a.out), a.backend, a.clock, cluster, a.force, events=not a.no_events)
+        try:
+            summ = run_one(a.pipeline, a.policy, a.rate, a.seed, Path(a.out), a.backend, a.clock, cluster, a.force, events=not a.no_events)
+        finally:
+            if a.backend == "real" and not a.keep_workers:
+                shutdown_workers()
         print(json.dumps({k: summ.get(k) for k in ("run", "attain_main", "scored_requests", "scored_unfinished_at_stop", "stop_reason",
                                                     "stop_s", "flips_total", "latency_p50_s", "latency_p99_s", "sim", "wall_s")}, indent=1))
     elif a.cmd == "matrix":
