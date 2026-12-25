@@ -1,6 +1,6 @@
 {
  "name": "rtx5090_2x8",
- "comment": "Two 8x RTX 5090 machines (PCIe, no NVLink). .36 plays the A100 node and runs the orchestrator; .35 plays the H100 node and the CPU TE. All traffic on the RoCE link 192.168.200.0/24 (the 10.156.154.x network is 1 Gb/s). GPUs 0-3 are on NUMA node 0 (CPUs 0-31,64-95), GPUs 4-7 and the NIC on NUMA node 1 (CPUs 32-63,96-127). Paths are inside the pave_ae container: /models = /data/hhy/models (read-only), /pave = /scratch/hhy/pave. Weights are copied to /dev/shm at start.",
+ "comment": "Two 8x RTX 5090 machines (PCIe, no NVLink). .36 plays the A100 node and runs the orchestrator; .35 plays the H100 node and the CPU TE. All traffic on the RoCE link 192.168.200.0/24 (the 10.156.154.x network is 1 Gb/s). GPUs 0-3 are on NUMA node 0 (CPUs 0-31,64-95), GPUs 4-7 and the NIC on NUMA node 1 (CPUs 32-63,96-127). Paths are inside the pave_ae container: /models = the model folder (read-only; /data/hhy/models on .36, /scratch/hhy/models on .35), /pave = /scratch/hhy/pave. Image lmsysorg/sglang:v0.5.10rc0 (same pins as this branch). .35 exposes only GPUs 4-7 to the container while 0-3 run other jobs. Weights are copied to /dev/shm at start.",
  "orchestrator_host": "192.168.200.1",
  "orchestrator_port": 7200,
  "orchestrator_node": "a100_80g-01",
