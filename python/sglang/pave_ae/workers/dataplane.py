@@ -77,6 +77,7 @@ class DataPlane:
         self.attached: dict[str, tuple] = {}
         self.stats = collections.Counter()
         self.engine, self.session, self.transport = None, None, "local"
+        self.rdma_broken: dict[str, int] = {}
         self.data_host = data_host
         if transport in ("auto", "rdma"):
             try:
@@ -93,7 +94,8 @@ class DataPlane:
                 log(f"RDMA unavailable ({exc!r}); using TCP for cross-machine pushes")
         if self.engine is None:
             self.transport = "tcp"
-            self._start_tcp_receiver()
+        # The TCP receiver always runs: it is the transport without RDMA, and the fallback if an RDMA write fails.
+        self._start_tcp_receiver()
 
     # ------------------------------------------------------------------ description for peers
     def descriptor(self) -> dict:
@@ -107,11 +109,16 @@ class DataPlane:
         """Copy tensors into a pool slot (async on `stream`). Returns {"key","size","manifest"}; call wait_staged()
         before the slot is pushed."""
         import torch
+        tensors, zero_dim = self._lift_0d(tensors)
         size = self._size(tensors)
         slot = self.buf.allocate(max(size, 1), key)
         if slot is None:
             raise MemoryError(f"data pool full staging {key} ({size} bytes): {self.buf._allocator.get_stats()}")
         manifest = self.buf.write_tensors_from_gpu(slot, tensors, stream)
+        for name, idx in zero_dim:                    # read back as 0-dim (read_tensor reshapes to the stored shape)
+            for entry in manifest.get(name, []):
+                if entry.get("list_index") == idx:
+                    entry["shape"] = []
         event = None
         if any(self._is_cuda(v) for v in tensors.values()):
             event = torch.cuda.Event()
@@ -176,11 +183,17 @@ class DataPlane:
             shm, base = self._attached(dest["shm"])
             ctypes.memmove(base + dest_offset, self.buf.pool_data_ptr + src_off, size)
             how = "shm"
-        elif self.transport == "rdma" and dest.get("transport") == "rdma":
+        elif self.transport == "rdma" and dest.get("transport") == "rdma" and not self.rdma_broken.get(dest["worker"]):
             ret = self.engine.transfer_sync_write(dest["session"], self.buf.pool_data_ptr + src_off, dest["pool_ptr"] + dest_offset, size)
             if ret < 0:
-                raise RuntimeError(f"RDMA write of {key} to {dest['worker']} failed ({ret})")
-            how = "rdma"
+                # do not lose the run over one peer's RDMA path: send over TCP from now on to that peer, and count it
+                self.rdma_broken[dest["worker"]] = ret
+                self.stats["rdma_failures"] += 1
+                self.log(f"RDMA write of {key} to {dest['worker']} failed ({ret}); using TCP to that worker from now on")
+                self._tcp_send(dest["tcp"], key, dest_offset, memoryview(self.pool_np)[src_off:src_off + size])
+                how = "tcp_after_rdma_failure"
+            else:
+                how = "rdma"
         else:
             self._tcp_send(dest["tcp"], key, dest_offset, memoryview(self.pool_np)[src_off:src_off + size])
             how = "tcp"
@@ -257,6 +270,29 @@ class DataPlane:
         if isinstance(v, (list, tuple)):
             return any(getattr(x, "is_cuda", False) for x in v)
         return getattr(v, "is_cuda", False)
+
+    @staticmethod
+    def _lift_0d(tensors: dict):
+        """The pool writes a tensor by viewing it as bytes, which a 0-dim tensor (e.g. a scheduler timestep) does not
+        allow: store those as shape (1,) and mark them so the manifest restores shape ()."""
+        import torch
+        out, zero_dim = {}, []
+        for name, v in tensors.items():
+            if torch.is_tensor(v) and v.dim() == 0:
+                out[name] = v.reshape(1)
+                zero_dim.append((name, None))
+            elif isinstance(v, (list, tuple)):
+                items = []
+                for i, t in enumerate(v):
+                    if torch.is_tensor(t) and t.dim() == 0:
+                        items.append(t.reshape(1))
+                        zero_dim.append((name, i))
+                    else:
+                        items.append(t)
+                out[name] = items
+            else:
+                out[name] = v
+        return out, zero_dim
 
     @staticmethod
     def _size(tensors: dict) -> int:

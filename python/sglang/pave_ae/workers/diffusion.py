@@ -43,12 +43,31 @@ def log(msg: str) -> None:
     print(f"[pave-worker {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def shapes(tensors: dict) -> str:
+    """Compact field -> shape listing for the worker log (one line per job)."""
+    out = []
+    for k, v in tensors.items():
+        if hasattr(v, "shape"):
+            out.append(f"{k}{list(v.shape)}")
+        elif isinstance(v, (list, tuple)) and v and hasattr(v[0], "shape"):
+            out.append(f"{k}[{len(v)}x{list(v[0].shape)}]")
+    return " ".join(out)
+
+
+def free_tcp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def build_server_args(a):
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
     kw = dict(model_path=a.model_path, num_gpus=1, disagg_role=a.role, disagg_role_device=a.device,
               dit_cpu_offload=False, vae_cpu_offload=False, text_encoder_cpu_offload=False,
               image_encoder_cpu_offload=False, dit_layerwise_offload=False, warmup=False,
-              output_path=a.out_dir, master_port=a.master_port)
+              output_path=a.out_dir, master_port=free_tcp_port())
     if a.weight_load_mode:
         kw["diffusion_weight_load_mode"] = a.weight_load_mode
     if a.attention_backend:
@@ -136,7 +155,7 @@ class DiffusionWorker:
                 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch
                 set_cuda_arch()
             set_global_server_args(self.server_args)
-            self.gpu = GPUWorker(local_rank=0, rank=0, master_port=self.a.master_port, server_args=self.server_args)
+            self.gpu = self._start_gpu_worker(GPUWorker)
             self.pipeline = self.gpu.pipeline
             self.device = torch.device("cuda", 0) if self.a.device == "cuda" else torch.device("cpu")
         # A CPU worker does not pin its pool: pinning would open a CUDA context on GPU 0 of its machine.
@@ -150,6 +169,22 @@ class DiffusionWorker:
             q: "queue.Queue[Job]" = queue.Queue()
             self.lanes[lane] = q
             threading.Thread(target=self._lane_loop, args=(lane, q), name=f"lane-{lane}", daemon=True).start()
+
+    def _start_gpu_worker(self, GPUWorker):
+        """GPUWorker with a rendezvous port chosen here, at the moment of use (single-rank process group on
+        127.0.0.1). A port picked elsewhere can be taken by the time it is bound; on EADDRINUSE pick another."""
+        last = None
+        for _ in range(5):
+            port = free_tcp_port()
+            self.server_args.master_port = port          # the value GPUWorker and ServerArgs consumers both see
+            try:
+                return GPUWorker(local_rank=0, rank=0, master_port=port, server_args=self.server_args)
+            except Exception as exc:                     # torch.distributed.DistNetworkError on a taken port
+                if "EADDRINUSE" not in str(exc) and "address already in use" not in str(exc).lower():
+                    raise
+                last = exc
+                log(f"rendezvous port {port} was taken; retrying with another")
+        raise last
 
     def send(self, header: dict):
         self.outbox.put(header)
@@ -237,6 +272,8 @@ class DiffusionWorker:
             if ckey not in self.const_staged:
                 self.const_staged[ckey] = self.data.stage(ckey, const)
             reply["const"] = self.const_staged[ckey]
+        if self.stats["jobs"] < 3:
+            log(f"TE {h['request_id']}: out {shapes(tensors)} const {shapes(const)}")
         reply["out"] = self.data.stage(h["out_key"], tensors)
         if h.get("return_latents_hash") and "latents" in tensors:
             reply["latents_sha"] = tensor_hash({"latents": tensors["latents"]})
@@ -260,6 +297,9 @@ class DiffusionWorker:
             req = stage.forward(req, self.server_args)       # same seeded CPU generator as the encoder: identical noise
             regenerated = True
         latents_sha = tensor_hash({"latents": req.latents}) if (h.get("return_latents_hash") and start == 0) else None
+        if self.stats["jobs"] < 3:
+            log(f"DiT {h['request_id']}: start {start} latents {list(req.latents.shape) if req.latents is not None else None} "
+                f"regenerated {regenerated}")
         scheduler = self.pipeline.get_module("scheduler")
         scheduler.set_timesteps(int(req.num_inference_steps), device=self.device)
         state = None
@@ -326,6 +366,8 @@ class DiffusionWorker:
         out_t, scalars = extract_transfer_fields(result)
         for k in BIG_ENCODER_FIELDS:
             out_t.pop(k, None)
+        if self.stats["jobs"] < 3:
+            log(f"DiT {h['request_id']}: done, result.latents {list(result.latents.shape)} out {shapes(out_t)}")
         out = self.data.stage(h["out_key"], out_t, stream, keep_on_gpu=True)
         freed = self._free_inputs(h, "done")
         self.send({"op": "done", "job": job.id, "lane": "DiT", "request_id": h["request_id"], "fields": scalars, "out": out,
@@ -336,6 +378,8 @@ class DiffusionWorker:
         t0 = time.time()
         tensors = self._inputs(h, stream)
         req = build_req(h["fields"], tensors)
+        if self.stats["jobs"] < 3:
+            log(f"VAE {h['request_id']}: in {shapes(tensors)}")
         req.suppress_logs = True
         req.save_output = False
         req.return_file_paths_only = False
@@ -534,7 +578,7 @@ def main(argv=None):
     ap.add_argument("--model-path", required=True)
     ap.add_argument("--device", default=None, choices=("cuda", "cpu"))
     ap.add_argument("--out-dir", default=None)
-    ap.add_argument("--master-port", type=int, default=29600)
+    ap.add_argument("--master-port", type=int, default=0, help="ignored: the worker picks its own rendezvous port")
     ap.add_argument("--cpu-threads", type=int, default=None)
     ap.add_argument("--weight-load-mode", default=None)
     ap.add_argument("--attention-backend", default=None)

@@ -151,7 +151,10 @@ class RealBackend(Backend):
         sh["backend"] = self
         if self.http is None:
             import aiohttp
-            self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30))
+            # SGLang streams cumulative output_ids/text: a late chunk of a 1840-token rewrite is tens of KB, so allow
+            # long lines (aiohttp's default buffer would reject them)
+            self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
+                                              read_bufsize=1 << 22)
 
     def node_of(self, raw) -> str:
         node = raw["node"]
@@ -244,11 +247,13 @@ class RealBackend(Backend):
         orch = f"tcp://{self.cfg['orchestrator_host']}:{int(self.cfg.get('orchestrator_port', 7200))}"
         argv = [py, "-m", f"{mod}.workers.diffusion", "--worker-id", w.id, "--orchestrator", orch, "--role", role,
                 "--model-path", self.model_paths.get(self.P["generator"], m["path"]),
-                "--out-dir", str(self.cfg.get("sample_dir", "/tmp/pave_ae/samples")), "--master-port", str(port + 1),
+                "--out-dir", str(self.cfg.get("sample_dir", "/tmp/pave_ae/samples")),
                 "--host-id", w.node, "--data-host", n.get("data_ip", n["host"]),
                 "--transport", self.cfg.get("transport", "auto"), "--pool-mb", str(self.cfg.get("pool_mb", 2048))]
         if n.get("ib_device"):
             argv += ["--ib-device", n["ib_device"]]
+        if self.cfg.get("diffusion_device") and role != "encoder":   # "cpu": CPU-only tests of the real worker code
+            argv += ["--device", self.cfg["diffusion_device"]]
         if role == "encoder" and self.cfg.get("te_cpu_threads"):
             argv += ["--cpu-threads", str(self.cfg["te_cpu_threads"])]
         if m.get("server_args"):
@@ -258,6 +263,18 @@ class RealBackend(Backend):
         return argv + [str(x) for x in m.get("extra_args", [])]
 
     async def _launch(self, w: WorkerHandle) -> dict:
+        """Start a worker and wait until it serves. A port chosen by the agent can be taken by another process before
+        the worker binds it; a worker that dies of that is started again with a fresh port (other failures raise)."""
+        for attempt in range(3):
+            try:
+                return await self._launch_once(w)
+            except RuntimeError as exc:
+                text = str(exc)
+                if attempt == 2 or not ("address already in use" in text.lower() or "EADDRINUSE" in text):
+                    raise
+                self._log(kind="port_conflict_relaunch", worker=w.id, node=w.node, attempt=attempt + 1)
+
+    async def _launch_once(self, w: WorkerHandle) -> dict:
         ag = self.agent(w.node)
         port = (await ag.call("free_port"))["port"]
         w.port = port

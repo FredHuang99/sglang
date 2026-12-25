@@ -44,6 +44,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
   every video hash must equal an uninterrupted request's and every PE token stream must equal greedy generation
   without interruption (checks DiT state transfer and PE abort + re-prefill), plus no worker errors.
 
+- `tests/cpu_harness/run.sh`: the real worker code without a GPU: real SGLang diffusion workers (TE, DiT, VAE) with
+  tiny random-weight Wan2.1 / Wan2.2-TI2V models, two local agents as two machines, smoke.py's diffusion, noise,
+  warm-up and pause/resume steps for both pipelines. Run it after changing worker or data-plane code.
+
 ## Bring-up on a new cluster
 
 1. Environment on every node: the official SGLang image for the base commit (or the same pip env), then

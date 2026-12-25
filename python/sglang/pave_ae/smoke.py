@@ -1,11 +1,12 @@
 """Smoke test of the real backend, in the order a bring-up needs it.
 
-python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21 [--steps agents,diffusion,noise,migrate,pe]
+python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21 [--steps agents,diffusion,noise,warmup,migrate,pe]
        [--node0 a100_80g-01 --node1 h100-01 --gpu0 0 --gpu1 1]
 
 agents     every agent answers; preflight summary (GPUs busy with other users' processes are listed)
 diffusion  CPU TE -> DiT (all steps) -> VAE on one GPU; times, video hash; DiT->VAE stays on the GPU
 noise      the DiT worker's regenerated initial noise equals the encoder's (SHA-256 of the latents)
+warmup     the run start-up's warm-up on these workers (TE, 2 DiT steps and a decode on each DiT+VAE worker)
 migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed on gpu1 of node1 (another machine
            when node1 differs: RDMA path); the video hash must equal the uninterrupted run's
 pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
@@ -39,22 +40,18 @@ async def full_request(be, rid, te, dit, vae, seed=7, prompt="a small boat sails
     t1 = time.time()
     await be._ensure_inputs(rid, "DiT", dit)
     t2 = time.time()
-    jid = f"{rid}.DiT.a0"
-    sent = {}
-
-    def on_step(h):
-        if pause_at and h["step"] >= pause_at and not sent:
-            sent["t"] = time.time()
-            be._ctl_send(dit, {"op": "pause", "job": jid})
-    out = await be._start_job(dit, "DiT", be._dit_header(rid, dit, 0, "a0"), job_id=jid, on_step=on_step)
+    hd = be._dit_header(rid, dit, 0, "a0")
+    if pause_at:
+        hd["stop_after_steps"] = pause_at     # deterministic pause point (pause latency is measured by overhead.py)
+    out = await be._job(dit, "DiT", hd)
     be._note_dit(rid, dit, out)
     t3 = time.time()
     timings.update(te_s=t1 - t0, te_to_dit_move_s=t2 - t1, dit_s=t3 - t2)
     if pause_at:
-        if out["op"] != "paused":
-            raise RuntimeError("DiT did not pause")
+        if out["op"] != "paused" or int(out["step"]) != pause_at:
+            raise RuntimeError(f"DiT did not pause at step {pause_at}: {out.get('op')} {out.get('step')}")
         k = int(out["step"])
-        timings.update(paused_at=k, pause_latency_s=t3 - sent["t"], state_bytes=out["out"]["size"])
+        timings.update(paused_at=k, state_bytes=out["out"]["size"])
         m0 = time.time()
         await be._ensure_inputs(rid, "DiT", resume_on)
         m1 = time.time()
@@ -98,7 +95,7 @@ async def run(a, cluster):
                       "mooncake": pf["mooncake"], "rdma": pf["rdma"]}
         out["agents"] = res
         print("agents", json.dumps(res, indent=1), flush=True)
-    if any(s in steps for s in ("diffusion", "noise", "migrate")):
+    if any(s in steps for s in ("diffusion", "noise", "warmup", "migrate")):
         te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
         d0 = be._new_handle(raw_of(node0, [a.gpu0], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
         d1 = be._new_handle(raw_of(node1, [a.gpu1], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
@@ -128,6 +125,17 @@ async def run(a, cluster):
                             "identical": r1.get("latents_sha") == r3.get("latents_sha") and r1.get("latents_sha") is not None}
             print("noise", json.dumps(out["noise"]), flush=True)
             be._drop_request("smoke-noise2")
+        if "warmup" in steps:          # the run start-up's warm-up (TE + 2-step DiT + decode on every worker)
+            import types
+            phys = [types.SimpleNamespace(uid=f"smoke-{w.id}") for w in (te, d0, d1)]
+            for p_, w in zip(phys, (te, d0, d1)):
+                be.by_physical[p_.uid] = w
+            t0 = time.time()
+            await be._warmup(phys)
+            for p_ in phys:
+                be.by_physical.pop(p_.uid, None)
+            out["warmup_s"] = time.time() - t0
+            print("warmup", out["warmup_s"], flush=True)
         if "migrate" in steps:
             out["migrate"] = await full_request(be, "smoke2", te, d0, d1, pause_at=10, resume_on=d1)
             out["migrate"]["same_video_as_uninterrupted"] = out["migrate"]["sha256"] == out["diffusion"]["sha256"]
@@ -177,7 +185,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cluster", required=True)
     ap.add_argument("--pipeline", default="HY_W21")
-    ap.add_argument("--steps", default="agents,diffusion,noise,migrate,pe")
+    ap.add_argument("--steps", default="agents,diffusion,noise,warmup,migrate,pe")
     ap.add_argument("--node0", default=None)
     ap.add_argument("--node1", default=None)
     ap.add_argument("--gpu0", type=int, default=0)
