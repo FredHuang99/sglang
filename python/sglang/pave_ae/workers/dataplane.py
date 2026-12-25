@@ -61,12 +61,14 @@ def _attach_shm(name: str):
 
 class DataPlane:
     def __init__(self, worker_id: str, host_id: str, pool_mb: int, transport: str = "auto", data_host: str = "",
-                 ib_device: str | None = None, gpu_cache_items: int = 8, log=print):
+                 ib_device: str | None = None, gpu_cache_items: int = 8, log=print, pin: bool | None = None):
         import torch
+        if pin is None:
+            pin = torch.cuda.is_available()
         TransferTensorBuffer = transfer_buffer_cls()
         self.worker_id, self.host_id, self.log = worker_id, host_id, log
         self.buf = TransferTensorBuffer(int(pool_mb) << 20, min_block_size=1 << 20, role_name=f"pave-{worker_id}", device="cpu",
-                                        shared_memory_backing=True, pin_memory=torch.cuda.is_available(), pin_memory_strict=False)
+                                        shared_memory_backing=True, pin_memory=pin, pin_memory_strict=False)
         self.pool_np = self.buf._pool.numpy()
         self.items: dict[str, dict] = {}           # key -> {"slot", "manifest", "size", "staged_event"}
         self.gpu_cache: collections.OrderedDict = collections.OrderedDict()

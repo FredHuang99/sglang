@@ -124,13 +124,24 @@ class DiffusionWorker:
         if self.a.fake:            # protocol / data-plane test without a model (tests/fake_e2e.py)
             self.device = torch.device("cpu")
         else:
+            # Same per-process set-up as SGLang's own scheduler process (run_scheduler_process + Scheduler.__init__):
+            # logger, CUDA arch, and the global server args that pipeline stages and loaders read.
             from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+            from sglang.multimodal_gen.runtime.server_args import set_global_server_args
+            from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger, globally_suppress_loggers
             self.server_args = build_server_args(self.a)
+            configure_logger(self.server_args)
+            globally_suppress_loggers()
+            if self.a.device == "cuda":
+                from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch
+                set_cuda_arch()
+            set_global_server_args(self.server_args)
             self.gpu = GPUWorker(local_rank=0, rank=0, master_port=self.a.master_port, server_args=self.server_args)
             self.pipeline = self.gpu.pipeline
             self.device = torch.device("cuda", 0) if self.a.device == "cuda" else torch.device("cpu")
+        # A CPU worker does not pin its pool: pinning would open a CUDA context on GPU 0 of its machine.
         self.data = DataPlane(self.a.worker_id, self.a.host_id or socket.gethostname(), self.a.pool_mb, self.a.transport,
-                              self.a.data_host, self.a.ib_device, log=log)
+                              self.a.data_host, self.a.ib_device, log=log, pin=(self.device.type == "cuda"))
         self.load_s = time.time() - t0
         self.lane_names = {"encoder": ["TE"], "denoiser": ["DiT"], "dit_vae": ["DiT", "VAE"]}[self.a.role]
         log(f"loaded {self.a.model_path} role={self.a.role} device={self.device} fake={self.a.fake} in {self.load_s:.1f}s; "
@@ -537,6 +548,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.device is None:
         a.device = "cpu" if a.role == "encoder" else "cuda"
+    if not a.fake:
+        # SGLang diffusion picks its platform when its modules are first imported; a CPU encoder must say so before
+        # that (its launcher sets the same variable before spawning a role process).
+        os.environ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE"] = "cpu" if a.device == "cpu" else "cuda"
     w = DiffusionWorker(a)
     w.load()
     w.serve()
