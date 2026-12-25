@@ -50,6 +50,9 @@ class Backend:
     def busy(self) -> bool:
         return False
 
+    def on_queue_enter(self, lane, request_id) -> None:
+        """A request was queued on lane (prefetch hook)."""
+
     def check(self) -> None:
         """Raise if something the backend runs in the background has failed."""
 

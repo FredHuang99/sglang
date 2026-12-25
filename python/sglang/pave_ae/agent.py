@@ -29,6 +29,54 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def parse_cpulist(text: str) -> set[int]:
+    out = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+def gpu_numa_map() -> dict[int, int]:
+    """nvidia-smi index (PCI bus order) -> NUMA node of the GPU, from sysfs."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return {}
+    m = {}
+    for line in out.splitlines():
+        idx, bus = [x.strip() for x in line.split(",")]
+        dom, rest = bus.split(":", 1)
+        try:
+            m[int(idx)] = int(open(f"/sys/bus/pci/devices/{dom[-4:].lower()}:{rest.lower()}/numa_node").read())
+        except Exception:
+            m[int(idx)] = -1
+    return m
+
+
+def numa_cpus() -> dict[int, set[int]]:
+    nodes = {}
+    base = "/sys/devices/system/node"
+    for d in os.listdir(base) if os.path.isdir(base) else []:
+        if d.startswith("node") and d[4:].isdigit():
+            nodes[int(d[4:])] = parse_cpulist(open(os.path.join(base, d, "cpulist")).read())
+    return nodes
+
+
+def run_text(cmd, timeout=30) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=isinstance(cmd, str))
+        return (r.stdout + r.stderr).strip()
+    except Exception as exc:
+        return f"error: {exc!r}"
+
+
 class Agent:
     def __init__(self, a):
         self.a = a
@@ -37,6 +85,26 @@ class Agent:
         self.gpu_released = asyncio.Event()
         self.sampler = None
         os.makedirs(a.log_dir, exist_ok=True)
+        self.gpu_numa = gpu_numa_map()
+        self.numa_cpus = numa_cpus()
+        self.reserved: set[int] = set()
+
+    def binding(self, gpus: list[int], cpus: str | None, exclude: str | None) -> set[int] | None:
+        """CPU set for a worker: explicit `cpus` (CPU TE), else the CPUs of its GPUs' NUMA nodes minus reserved ones."""
+        if cpus:
+            chosen = parse_cpulist(cpus)
+            self.reserved |= chosen
+            return chosen
+        excl = self.reserved | (parse_cpulist(exclude) if exclude else set())
+        nodes = {self.gpu_numa.get(g, -1) for g in gpus}
+        if not gpus or -1 in nodes or not self.numa_cpus:
+            allowed = set().union(*self.numa_cpus.values()) if self.numa_cpus else None
+        else:
+            allowed = set().union(*(self.numa_cpus[n] for n in nodes))
+        if allowed is None:
+            return None
+        allowed -= excl
+        return allowed or None
 
     # ------------------------------------------------------------------ commands
     async def spawn(self, m):
@@ -47,19 +115,24 @@ class Agent:
             await self.gpu_released.wait()
         env = dict(os.environ)
         env.update({k: str(v) for k, v in m.get("env", {}).items()})
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"          # CUDA indices = nvidia-smi indices
         if gpus:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpus)
+        cpuset = self.binding(gpus, m.get("cpus"), m.get("exclude_cpus")) if m.get("numa") or m.get("cpus") else None
         log_path = os.path.join(self.a.log_dir, m.get("log") or f"{m['id']}.log")
         fh = open(log_path, "ab")
-        fh.write(f"\n==== spawn {time.strftime('%Y-%m-%d %H:%M:%S')} gpus={gpus} argv={m['argv']}\n".encode())
+        fh.write(f"\n==== spawn {time.strftime('%Y-%m-%d %H:%M:%S')} gpus={gpus} cpus={len(cpuset) if cpuset else 'all'} argv={m['argv']}\n".encode())
         fh.flush()
         t0 = time.time()
-        p = subprocess.Popen(m["argv"], env=env, stdout=fh, stderr=subprocess.STDOUT, cwd=m.get("cwd"), start_new_session=True)
+        pre = (lambda: os.sched_setaffinity(0, cpuset)) if cpuset else None
+        p = subprocess.Popen(m["argv"], env=env, stdout=fh, stderr=subprocess.STDOUT, cwd=m.get("cwd"), start_new_session=True,
+                             preexec_fn=pre)
         self.procs[m["id"]] = {"popen": p, "gpus": gpus, "log": log_path, "spawn_t": t0, "fh": fh, "argv": m["argv"]}
         for g in gpus:
             self.gpu_owner[g] = m["id"]
         asyncio.ensure_future(self._reap(m["id"]))
-        return {"pid": p.pid, "spawn_t": t0, "waited_for_gpus_s": t0 - t_req, "log": log_path}
+        binding = {"cpus": len(cpuset) if cpuset else None, "numa": sorted({self.gpu_numa.get(g, -1) for g in gpus})}
+        return {"pid": p.pid, "spawn_t": t0, "waited_for_gpus_s": t0 - t_req, "log": log_path, "binding": binding}
 
     async def _reap(self, wid):
         info = self.procs.get(wid)
@@ -71,10 +144,24 @@ class Agent:
         info["exit_code"] = p.returncode
         info["exit_t"] = time.time()
         info["fh"].close()
+        info["shm_removed"] = self._remove_shm(wid)
         for g in info["gpus"]:
             if self.gpu_owner.get(g) == wid:
                 del self.gpu_owner[g]
         self.gpu_released.set()
+
+    @staticmethod
+    def _remove_shm(wid: str) -> int:
+        """A killed worker cannot unlink its data-plane pool; remove it so pinned host memory is not leaked."""
+        import glob
+        n = 0
+        for path in glob.glob(f"/dev/shm/sgl_diff_pave-{glob.escape(wid)}_*"):
+            try:
+                os.unlink(path)
+                n += 1
+            except OSError:
+                pass
+        return n
 
     async def kill(self, m):
         wid = m["id"]
@@ -88,7 +175,7 @@ class Agent:
                 os.killpg(p.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            deadline = t0 + float(m.get("timeout", 15))
+            deadline = t0 + float(m.get("timeout", 2))     # a drained worker holds nothing: short grace, then SIGKILL
             while p.poll() is None and time.time() < deadline:
                 await asyncio.sleep(0.05)
             if p.poll() is None:
@@ -98,7 +185,8 @@ class Agent:
                     pass
         while "exit_t" not in info:
             await asyncio.sleep(0.05)
-        return {"exit_code": info["exit_code"], "kill_s": time.time() - t0, "lived_s": info["exit_t"] - info["spawn_t"]}
+        return {"exit_code": info["exit_code"], "kill_s": time.time() - t0, "lived_s": info["exit_t"] - info["spawn_t"],
+                "shm_removed": info.get("shm_removed")}
 
     async def status(self, m):
         return {"procs": {k: {"pid": v["popen"].pid, "gpus": v["gpus"], "alive": v["popen"].poll() is None,
@@ -152,6 +240,33 @@ class Agent:
 
     async def free_port(self, m):
         return {"port": free_port()}
+
+    async def preflight(self, m):
+        """Node check before experiments: GPUs (and other users' processes on them), memory, shm, RDMA, Python env."""
+        py = m.get("python", sys.executable)
+        loop = asyncio.get_running_loop()
+        run = lambda c, t=60: loop.run_in_executor(None, run_text, c, t)
+        checks = {
+            "gpus": run(["nvidia-smi", "--query-gpu=index,name,driver_version,memory.used,memory.total,utilization.gpu",
+                         "--format=csv,noheader"]),
+            "gpu_processes": run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"]),
+            "mem": run(["free", "-g"]),
+            "disks": run("df -h -x tmpfs -x devtmpfs -x overlay 2>/dev/null | sort -k4 -h | tail -6; df -h /dev/shm"),
+            "rdma": run("ls /sys/class/infiniband 2>&1; for d in /sys/class/infiniband/*; do cat $d/ports/1/state 2>/dev/null; done"),
+            "peermem": run("lsmod | grep -E 'nvidia_peermem|nv_peer_mem' || echo none"),
+            "python": run([py, "-c", "import torch, sglang, zmq, aiohttp; print(torch.__version__, torch.version.cuda, "
+                                     "torch.cuda.is_available(), torch.cuda.device_count(), torch.cuda.get_arch_list())"], 300),
+            "mooncake": run([py, "-c", "import mooncake.engine; print('ok')"], 120),
+            "clock": run("timedatectl 2>/dev/null | grep -E 'synchronized|NTP' || date"),
+        }
+        out = {k: await v for k, v in checks.items()}
+        out["gpu_numa"] = self.gpu_numa
+        out["numa_cpus"] = {k: len(v) for k, v in self.numa_cpus.items()}
+        out["foreign_gpu_processes"] = len([l for l in out["gpu_processes"].splitlines() if l.strip()]) - \
+            sum(1 for v in self.procs.values() if v["popen"].poll() is None)
+        for path in m.get("paths", []):
+            out[f"path:{path}"] = await run(["du", "-sh", path], 600)
+        return out
 
     # ------------------------------------------------------------------ loop
     async def serve(self):

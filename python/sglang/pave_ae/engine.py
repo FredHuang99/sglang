@@ -34,7 +34,7 @@ BACKEND_KINDS = ("completion", "boundary", "ready")
 
 
 class LiveEngine(OsdiSimulator):
-    def __init__(self, *args, backend, scored_ids=None, stop_tick: int | None = None, **kwargs):
+    def __init__(self, *args, backend, scored_ids=None, stop_tick: int | None = None, slo_s: float | None = None, **kwargs):
         self.backend = backend
         self._booting = True
         super().__init__(*args, **kwargs)
@@ -42,6 +42,7 @@ class LiveEngine(OsdiSimulator):
         self.scored_ids = set(scored_ids) if scored_ids is not None else None
         self.scored_done = 0
         self.stop_tick = stop_tick
+        self.slo_ticks = ticks(slo_s) if slo_s is not None else None
         self.stop_reason = None
         self._waiter: asyncio.Future | None = None
         self.loop_stats = {"tick_groups": 0, "events": 0, "control_cpu_s": 0.0, "max_group_cpu_s": 0.0, "late_ns_max": 0}
@@ -70,6 +71,11 @@ class LiveEngine(OsdiSimulator):
         heapq.heappush(self.events, (int(tick), PRIORITIES[kind], seq, kind, payload))
         if self._waiter is not None and not self._waiter.done():
             self._waiter.set_result(None)
+
+    def emit(self, event: str, **fields) -> None:
+        super().emit(event, **fields)
+        if event == "queue_enter":
+            self.backend.on_queue_enter(self.lanes[fields["lane_uid"]], fields["request_id"])
 
     # ------------------------------------------------------------------ execution start (simulator code, live run)
     def start(self, lane) -> None:
@@ -156,7 +162,19 @@ class LiveEngine(OsdiSimulator):
         if self.stop_tick is not None and self.clock_tick >= self.stop_tick:
             self.stop_reason = "stop_time"
             return True
+        if self.scored_ids and self.slo_ticks is not None and self.clock_tick > self.measure_last_arrival_tick():
+            # every scored request still unfinished is already past its deadline: nothing left can change attainment
+            late = max((ticks(self.requests[r].arrival_s) for r in self.scored_ids if self.requests[r].finished_s is None),
+                       default=None)
+            if late is not None and self.clock_tick > late + self.slo_ticks:
+                self.stop_reason = "remaining_scored_past_deadline"
+                return True
         return False
+
+    def measure_last_arrival_tick(self) -> int:
+        if not hasattr(self, "_last_scored_tick"):
+            self._last_scored_tick = max(ticks(self.requests[r].arrival_s) for r in self.scored_ids)
+        return self._last_scored_tick
 
     async def _wait(self, deadline: int | None) -> None:
         loop = asyncio.get_running_loop()

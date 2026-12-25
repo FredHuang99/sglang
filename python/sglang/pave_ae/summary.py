@@ -28,7 +28,8 @@ def _clean(obj):
 def summarize_live(result: dict, req, slo: dict, ladder, slo_multiple: float = 5.0) -> tuple[dict, list[dict]]:
     res = copy.copy(result)
     res["requests"] = [dict(r, finished_s=r["finished_s"] if r["finished_s"] is not None else math.inf) for r in result["requests"]]
-    summary, rows = summarize(res, req.plan, slo, ladder)
+    with np.errstate(invalid="ignore"):
+        summary, rows = summarize(res, req.plan, slo, ladder)
     L0 = slo["L0_s"]
     scored = [r for r in rows if r["measured"]]
     unfinished = [r["id"] for r in scored if not math.isfinite(r["finish_s"])]

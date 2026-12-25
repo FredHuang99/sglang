@@ -1,15 +1,18 @@
 """Re-profile a cluster through the experiment's own workers and write a profile overlay for the simulator.
 
-python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_5090 \
-    --hardware a100_80g=nodeA --hardware h100=nodeB [--reps 2] [--quick]
+python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here \
+    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01 [--reps 1] [--quick]
 
-Measured as the live engine sees them (orchestrator clock: request sent -> tokens / result received):
-  PE   TTFT and TPOT on the existing profile grid (input x output keys), for TP1 and TP2 workers
-  DiT  one full 50-step denoise on a single-GPU worker;  VAE  one decode;  TE  one CPU encode
-  startup of a PE worker (per width) and of a diffusion worker: agent spawn -> serving
+Measured as the live engine sees them (orchestrator clock):
+  PE    TTFT and TPOT on the existing profile grid (input x output keys) for TP1 and TP2 workers
+  DiT   one full 50-step denoise on a single-GPU worker (inputs already on the worker, as after a prefetch)
+  VAE   one decode;  TE  one CPU encode (on the dedicated TE cores)
+  startup  agent spawn -> serving, for a PE worker of each width and for a diffusion worker
+  interference (reported, not written into the profiles): DiT time while the same GPU's VAE lane decodes
+Per node, the PE TP1 / PE TP2 / DiT measurements run concurrently on different GPUs, and the nodes run in parallel.
 The output is a copy of the inputs directory whose profiles.json has these tables replaced for each listed hardware
-name (allocations, ladders and menus are unchanged), re-checksummed. Point PAVE_AE_INPUTS at it to get the
-simulator's prediction for this cluster; requests_gen --c0-from-profiles then gives the matching request rates.
+name (allocations, ladders and menus unchanged), re-checksummed. PAVE_AE_INPUTS=<out> gives the simulator's
+prediction for this cluster; requests_gen --c0-from-profiles gives the matching request rates.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from pathlib import Path
 from . import INPUTS_DIR
 from .backends.real import RealBackend, input_ids
 from .clock import RealClock
+from .smoke import raw_of
 
 from pave_ilp.profiles import digest  # noqa: E402
 from pave_sim.osdi.run import PIPELINES  # noqa: E402
@@ -53,64 +57,103 @@ async def measure_pe(be: RealBackend, w, inp: int, out: int) -> tuple[float, flo
     return (first - t0) * 1000, ((last - first) / (out - 1) * 1000) if out > 1 else 0.0
 
 
-def raw_of(node, gpus, template, width, stages):
-    return {"id": f"{node}:prof:{template}", "node": node, "gpu_ids": list(gpus), "hardware": "profile", "template": template,
-            "bundle_size": width, "stages": {s: {} for s in stages}}
+async def profile_pe(be, node, gpus, width, points, reps, hw):
+    w = be._new_handle(raw_of(node, gpus, f"PE_TP{width}_Only", width, ["PE"]))
+    rec = await be._launch(w)
+    res = {}
+    for inp, out in points:
+        r = [await measure_pe(be, w, inp, out) for _ in range(reps)]
+        res[f"{inp},{out},{width}"] = (statistics.mean(x[0] for x in r), statistics.mean(x[1] for x in r))
+        print(f"{hw} PE TP{width} in={inp} out={out} ttft={res[f'{inp},{out},{width}'][0]:.1f}ms "
+              f"tpot={res[f'{inp},{out},{width}'][1]:.2f}ms", flush=True)
+    await be._retire_worker(w, evacuate=False)
+    return rec["startup_s"] * 1000, res
+
+
+async def profile_generator(be, te, node, gpu, reps, hw):
+    dit = be._new_handle(raw_of(node, [gpu], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
+    rec = await be._launch(dit)
+    te_t, dit_t, vae_t = [], [], []
+    for k in range(reps + 1):                      # round 0 is a warm-up, not recorded
+        rid = f"prof-{hw}-{k}"
+        t0 = time.perf_counter()
+        res = await be._job(te, "TE", be._te_header(rid, "a red fox runs through fresh snow at dawn", k))
+        be._note_te(rid, te, res)
+        t1 = time.perf_counter()
+        await be._ensure_inputs(rid, "DiT", dit)
+        t2 = time.perf_counter()
+        out = await be._job(dit, "DiT", be._dit_header(rid, dit, 0, "p"))
+        be._note_dit(rid, dit, out)
+        t3 = time.perf_counter()
+        r = be.req[rid]
+        keep = k == reps                            # the last DiT output feeds the interference test
+        await be._job(dit, "VAE", {"request_id": rid, "fields": r["dit_fields"],
+                                   "inputs": [{"key": r["dit"], "manifest": be.loc[r["dit"]]["manifest"],
+                                               "free": "never" if keep else "always"}]})
+        t4 = time.perf_counter()
+        if k:
+            te_t.append((t1 - t0) * 1000)
+            dit_t.append((t3 - t2) * 1000)
+            vae_t.append((t4 - t3) * 1000)
+        print(f"{hw} TE {(t1 - t0):.2f}s DiT {(t3 - t2):.2f}s VAE {(t4 - t3):.2f}s", flush=True)
+    # interference: DiT on the same GPU while its VAE lane decodes back to back
+    r = be.req[f"prof-{hw}-{reps}"]
+    vkey, vman, vfields = r["dit"], be.loc[r["dit"]]["manifest"], r["dit_fields"]
+    rid2 = f"prof-{hw}-intf"
+    res = await be._job(te, "TE", be._te_header(rid2, "a red fox runs through fresh snow at dawn", 99))
+    be._note_te(rid2, te, res)
+    await be._ensure_inputs(rid2, "DiT", dit)
+    stop = asyncio.Event()
+
+    async def vae_loop():
+        n = 0
+        while not stop.is_set():
+            await be._job(dit, "VAE", {"request_id": f"{rid2}-v{n}", "fields": vfields,
+                                       "inputs": [{"key": vkey, "manifest": vman, "free": "never"}]})
+            n += 1
+        return n
+    vt = asyncio.ensure_future(vae_loop())
+    t0 = time.perf_counter()
+    out = await be._job(dit, "DiT", be._dit_header(rid2, dit, 0, "i"))
+    dit_busy = (time.perf_counter() - t0) * 1000
+    stop.set()
+    n_vae = await vt
+    be._note_dit(rid2, dit, out)
+    for x in (f"prof-{hw}-{reps}", rid2):
+        be._drop_request(x)
+    await be._retire_worker(dit, evacuate=False)
+    return {"dit_startup_ms": rec["startup_s"] * 1000, "te_ms": statistics.mean(te_t), "dit_ms": statistics.mean(dit_t),
+            "vae_ms": statistics.mean(vae_t), "dit_with_vae_ms": dit_busy, "vae_during_dit": n_vae,
+            "dit_slowdown_with_vae": dit_busy / statistics.mean(dit_t) - 1}
 
 
 async def profile(a, cluster):
     P = PIPELINES[a.pipeline]
-    out_dir = Path(a.out)
-    be = RealBackend(RealClock(), cluster, out_dir / "_profile_backend", a.pipeline)
+    be = RealBackend(RealClock(), cluster, Path(a.out) / "_profile_backend", a.pipeline)
     await be._infra()
+    await be.stage_weights()
     be.wall_t0 = time.time()
-    measured: dict = {"pipeline": a.pipeline, "hardware": {}, "started": time.time()}
     src = json.loads((Path(INPUTS_DIR) / P["ilp"] / "profiles.json").read_text())
-    values = src["values"]
     pe_pre = PE_PREFIX[P["pe_model"]]
-    gen_pre = GEN_PREFIX[P["generator"]]
     ref_hw = "a100_80g" if P["pe_model"] == "pe7b" else "a100_40g"
-    grid = values[f"{pe_pre}_{ref_hw}_nvlink_ttft_ms"]
+    grid = src["values"][f"{pe_pre}_{ref_hw}_nvlink_ttft_ms"]
     points = [(int(i), int(o)) for i, outs in grid.items() for o in outs]
     if a.quick:
         points = [p for p in points if p[0] <= 512]
-    for hw, node in a.hardware:
-        m = {"node": node, "pe": {}, "pe_startup_ms": {}}
-        for width in a.widths:
-            w = be._new_handle(raw_of(node, range(width), f"PE_TP{width}_Only", width, ["PE"]))
-            rec = await be._launch(w)
-            m["pe_startup_ms"][width] = rec["startup_s"] * 1000
-            for inp, out in points:
-                reps = [await measure_pe(be, w, inp, out) for _ in range(a.reps)]
-                m["pe"][f"{inp},{out},{width}"] = (statistics.mean(r[0] for r in reps), statistics.mean(r[1] for r in reps))
-                print(f"{hw} PE TP{width} in={inp} out={out} ttft={m['pe'][f'{inp},{out},{width}'][0]:.1f}ms "
-                      f"tpot={m['pe'][f'{inp},{out},{width}'][1]:.2f}ms", flush=True)
-            await be._retire_worker(w)
-        te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
-        dit = be._new_handle(raw_of(node, [a.dit_gpu], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
-        recs = await asyncio.gather(be._launch(te), be._launch(dit))
-        m["dit_startup_ms"] = recs[1]["startup_s"] * 1000
-        te_t, dit_t, vae_t = [], [], []
-        for k in range(a.reps + 1):              # first round is a warm-up, not recorded
-            t0 = time.perf_counter()
-            te_out = await be._job(te, "TE", {"request_id": f"prof{k}", "prompt": "a red fox runs through fresh snow at dawn",
-                                              "seed": k, **be.video})
-            t1 = time.perf_counter()
-            dit_out = await be._job(dit, "DiT", {"request_id": f"prof{k}", "fields": te_out["header"]["fields"], "start_step": 0},
-                                    base=te_out["frames"])
-            t2 = time.perf_counter()
-            await be._job(dit, "VAE", {"request_id": f"prof{k}", "fields": dit_out["header"]["fields"]}, base=dit_out["frames"])
-            t3 = time.perf_counter()
-            if k:
-                te_t.append((t1 - t0) * 1000)
-                dit_t.append((t2 - t1) * 1000)
-                vae_t.append((t3 - t2) * 1000)
-            print(f"{hw} TE {(t1 - t0):.2f}s DiT {(t2 - t1):.2f}s VAE {(t3 - t2):.2f}s", flush=True)
-        m.update(te_ms=statistics.mean(te_t), dit_ms=statistics.mean(dit_t), vae_ms=statistics.mean(vae_t))
-        await asyncio.gather(be._retire_worker(te), be._retire_worker(dit))
-        measured["hardware"][hw] = m
+    te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
+    await be._launch(te)
+
+    async def per_node(hw, node):
+        g = a.gpus
+        pe1, pe2 = await asyncio.gather(profile_pe(be, node, [g[0]], 1, points, a.reps, hw),
+                                        profile_pe(be, node, [g[1], g[2]], 2, points, a.reps, hw))
+        gen = await profile_generator(be, te, node, g[3], a.reps, hw)
+        return hw, {"node": node, "pe": {**pe1[1], **pe2[1]}, "pe_startup_ms": {1: pe1[0], 2: pe2[0]}, **gen}
+    t0 = time.time()
+    results = await asyncio.gather(*(per_node(hw, node) for hw, node in a.hardware))
+    await be._retire_worker(te, evacuate=False)
     await be.stop_all()
-    return measured, src
+    return {"pipeline": a.pipeline, "hardware": dict(results), "minutes": (time.time() - t0) / 60, "reps": a.reps}, src
 
 
 def write_overlay(a, measured, src):
@@ -133,8 +176,6 @@ def write_overlay(a, measured, src):
         for width, ms in m["pe_startup_ms"].items():
             for mode in ("optimized", "non_optimized"):
                 v.setdefault(f"{pe_pre}_{hw}_nvlink_init_time_{mode}_ms", {})[str(width)] = round(ms, 3)
-                if pe_pre == "pe7b":     # Hunyuan PE startup is read from the A800 table when startup="archived"
-                    v.setdefault(f"pe7b_a800_nvlink_init_time_{mode}_old_s", {})[str(width)] = round(ms / 1000, 3)
         v.setdefault(f"{gen_pre}_{hw}_nvlink_denoiser_duration_ms", {})["1"] = round(m["dit_ms"], 3)
         v.setdefault(f"{gen_pre}_{hw}_nvlink_decoder_duration_ms", {})["1"] = round(m["vae_ms"], 3)
         for mode in ("optimized", "non_optimized"):
@@ -145,8 +186,11 @@ def write_overlay(a, measured, src):
     where = ",".join("%s=%s" % (h, m["node"]) for h, m in measured["hardware"].items())
     snap["source_name"] = "pave_ae profile_tool %s on %s" % (time.strftime("%Y-%m-%d %H:%M"), where)
     path.write_text(json.dumps(snap, indent=1))
-    (out_dir / "profile_measured.json").write_text(json.dumps(measured, indent=1))
+    (out_dir / f"profile_measured_{a.pipeline}.json").write_text(json.dumps(measured, indent=1))
     print("profile overlay ->", path)
+    for hw, m in measured["hardware"].items():
+        print(f"{hw}: TE {m['te_ms']:.0f} ms, DiT {m['dit_ms'] / 1000:.1f} s, VAE {m['vae_ms'] / 1000:.2f} s, "
+              f"DiT with concurrent VAE +{100 * m['dit_slowdown_with_vae']:.1f}% ({m['vae_during_dit']} decodes)")
 
 
 def main(argv=None):
@@ -155,8 +199,7 @@ def main(argv=None):
     ap.add_argument("--pipeline", required=True, choices=list(PIPELINES))
     ap.add_argument("--out", required=True)
     ap.add_argument("--hardware", action="append", required=True, help="hardware_name=node (repeat)")
-    ap.add_argument("--widths", type=int, nargs="*", default=[1, 2])
-    ap.add_argument("--dit-gpu", type=int, default=0)
+    ap.add_argument("--gpus", type=int, nargs=4, default=[0, 1, 2, 3], help="PE TP1, PE TP2 (two), DiT")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--quick", action="store_true", help="PE grid inputs <= 512 only")
     a = ap.parse_args(argv)
@@ -164,9 +207,11 @@ def main(argv=None):
     cluster = json.loads(Path(a.cluster).read_text())
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    measured, src = loop.run_until_complete(profile(a, cluster))
+    try:
+        measured, src = loop.run_until_complete(profile(a, cluster))
+    finally:
+        loop.run_until_complete(RealBackend.shutdown_all())
     write_overlay(a, measured, src)
-    loop.run_until_complete(RealBackend.shutdown_all())
 
 
 if __name__ == "__main__":

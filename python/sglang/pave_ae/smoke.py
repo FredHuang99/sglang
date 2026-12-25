@@ -1,14 +1,16 @@
-"""Smoke test of the real backend's pieces, in the order a bring-up needs them.
+"""Smoke test of the real backend, in the order a bring-up needs it.
 
-python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21 [--steps agents,diffusion,migrate,pe]
+python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21 [--steps agents,diffusion,noise,migrate,pe]
+       [--node0 a100_80g-01 --node1 h100-01 --gpu0 0 --gpu1 1]
 
-agents     every node agent answers; nvidia-smi sampler starts and stops
-diffusion  CPU TE -> DiT (all steps) -> VAE on one GPU of the first node; prints times and the video hash
-migrate    the same request again, DiT paused at step 10 on GPU 0 and resumed on GPU 1 (a second worker);
-           the decoded video's hash is compared with the uninterrupted run (equal = state moved exactly)
-pe         PE TP1 server: stream 64 tokens; then a second request aborted after ~16 tokens and re-prefilled on a TP2
-           server with prompt + produced tokens to finish the remaining ones
-Writes smoke_<time>.json next to the cluster file.
+agents     every agent answers; preflight summary (GPUs busy with other users' processes are listed)
+diffusion  CPU TE -> DiT (all steps) -> VAE on one GPU; times, video hash; DiT->VAE stays on the GPU
+noise      the DiT worker's regenerated initial noise equals the encoder's (SHA-256 of the latents)
+migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed on gpu1 of node1 (another machine
+           when node1 differs: RDMA path); the video hash must equal the uninterrupted run's
+pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
+           with prompt + produced tokens, asking for exactly the rest
+Writes smoke_<time>.json.
 """
 from __future__ import annotations
 
@@ -20,77 +22,118 @@ from pathlib import Path
 
 from .backends.real import RealBackend, input_ids
 from .clock import RealClock
-from .profile_tool import raw_of
+
+
+def raw_of(node, gpus, template, width, stages):
+    return {"id": f"{node}:test:{template}:{'_'.join(map(str, gpus))}", "node": node, "gpu_ids": list(gpus),
+            "hardware": "test", "template": template, "bundle_size": width, "stages": {s: {} for s in stages}}
+
+
+async def full_request(be, rid, te, dit, vae, seed=7, prompt="a small boat sails across a calm lake at sunset", pause_at=None,
+                       resume_on=None, timings=None):
+    """TE on te -> DiT on dit (optionally paused at step `pause_at` and resumed on `resume_on`) -> VAE on vae."""
+    timings = {} if timings is None else timings
+    t0 = time.time()
+    res = await be._job(te, "TE", be._te_header(rid, prompt, seed))
+    be._note_te(rid, te, res)
+    t1 = time.time()
+    await be._ensure_inputs(rid, "DiT", dit)
+    t2 = time.time()
+    jid = f"{rid}.DiT.a0"
+    sent = {}
+
+    def on_step(h):
+        if pause_at and h["step"] >= pause_at and not sent:
+            sent["t"] = time.time()
+            be._ctl_send(dit, {"op": "pause", "job": jid})
+    out = await be._start_job(dit, "DiT", be._dit_header(rid, dit, 0, "a0"), job_id=jid, on_step=on_step)
+    be._note_dit(rid, dit, out)
+    t3 = time.time()
+    timings.update(te_s=t1 - t0, te_to_dit_move_s=t2 - t1, dit_s=t3 - t2)
+    if pause_at:
+        if out["op"] != "paused":
+            raise RuntimeError("DiT did not pause")
+        k = int(out["step"])
+        timings.update(paused_at=k, pause_latency_s=t3 - sent["t"], state_bytes=out["out"]["size"])
+        m0 = time.time()
+        await be._ensure_inputs(rid, "DiT", resume_on)
+        m1 = time.time()
+        out = await be._job(resume_on, "DiT", be._dit_header(rid, resume_on, k, "a1"))
+        be._note_dit(rid, resume_on, out)
+        timings.update(state_move_s=m1 - m0, resumed_dit_s=time.time() - m1)
+    v0 = time.time()
+    await be._ensure_inputs(rid, "VAE", vae)
+    v1 = time.time()
+    r = be.req[rid]
+    fut = asyncio.get_running_loop().create_future()
+    be.hashes.pop(rid, None)
+    res = await be._job(vae, "VAE", {"request_id": rid, "fields": r["dit_fields"], "save_sample": True,
+                                     "inputs": [{"key": r["dit"], "manifest": be.loc[r["dit"]]["manifest"], "free": "always"}]})
+    be.loc.pop(r["dit"], None)
+    timings.update(dit_to_vae_move_s=v1 - v0, vae_s=time.time() - v1, shape=res.get("shape"))
+    for _ in range(600):
+        if rid in be.hashes:
+            break
+        await asyncio.sleep(0.1)
+    timings["sha256"] = be.hashes.get(rid)
+    return timings
 
 
 async def run(a, cluster):
     out = {"started": time.time(), "pipeline": a.pipeline}
     be = RealBackend(RealClock(), cluster, Path(a.out) / "smoke_backend", a.pipeline)
     await be._infra()
+    await be.stage_weights()
     be.wall_t0 = time.time()
     steps = a.steps.split(",")
     nodes = list(cluster["nodes"])
-    node0 = nodes[0]
+    node0 = a.node0 or nodes[0]
+    node1 = a.node1 or node0
     if "agents" in steps:
         res = {}
         for n in nodes:
             t0 = time.time()
-            st = await be.agent(n).call("status", timeout=10)
-            port = await be.agent(n).call("free_port", timeout=10)
-            s1 = await be.agent(n).call("gpu_sampler_start", path=f"/tmp/pave_ae/smoke_gpu_{n}.csv", interval_ms=500, timeout=10)
-            await asyncio.sleep(1.5)
-            s2 = await be.agent(n).call("gpu_sampler_stop", timeout=10)
-            res[n] = {"rtt_s": time.time() - t0, "procs": len(st["procs"]), "free_port": port["port"], "sampler": s1.get("error") or "ok"}
+            pf = await be.agent(n).call("preflight", timeout=900, python=cluster.get("python", "python3"))
+            res[n] = {"rtt_s": time.time() - t0, "gpu_processes": pf["gpu_processes"], "python": pf["python"],
+                      "mooncake": pf["mooncake"], "rdma": pf["rdma"]}
         out["agents"] = res
-        print("agents", json.dumps(res), flush=True)
-    if "diffusion" in steps or "migrate" in steps:
+        print("agents", json.dumps(res, indent=1), flush=True)
+    if any(s in steps for s in ("diffusion", "noise", "migrate")):
         te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
         d0 = be._new_handle(raw_of(node0, [a.gpu0], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
-        recs = await asyncio.gather(be._launch(te), be._launch(d0))
-        out["startup"] = {"te_s": recs[0]["startup_s"], "dit_vae_s": recs[1]["startup_s"]}
-        print("startup", out["startup"], flush=True)
-        hdr = {"request_id": "smoke", "prompt": "a small boat sails across a calm lake at sunset", "seed": 7, **be.video}
-        t0 = time.time()
-        te_out = await be._job(te, "TE", hdr)
-        t1 = time.time()
-        steps_seen = []
-        dit_out = await be._job(d0, "DiT", {"request_id": "smoke", "fields": te_out["header"]["fields"], "start_step": 0},
-                                base=te_out["frames"], on_step=lambda h: steps_seen.append(h["step"]))
-        t2 = time.time()
-        vae = await be._job(d0, "VAE", {"request_id": "smoke", "fields": dit_out["header"]["fields"], "save_sample": True},
-                            base=dit_out["frames"])
-        t3 = time.time()
-        out["diffusion"] = {"te_s": t1 - t0, "dit_s": t2 - t1, "vae_s": t3 - t2, "steps_reported": len(steps_seen),
-                            "sha256": vae["header"]["sha256"], "shape": vae["header"]["shape"], "sample": vae["header"]["sample"]}
-        print("diffusion", json.dumps(out["diffusion"]), flush=True)
+        d1 = be._new_handle(raw_of(node1, [a.gpu1], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
+        recs = await asyncio.gather(be._launch(te), be._launch(d0), be._launch(d1))
+        out["startup_s"] = {"te": recs[0]["startup_s"], "dit_vae0": recs[1]["startup_s"], "dit_vae1": recs[2]["startup_s"]}
+        out["data_plane"] = {w.id: w.data for w in (te, d0, d1)}
+        print("startup", out["startup_s"], {w.id: (w.data or {}).get("transport") for w in (te, d0, d1)}, flush=True)
+        if "diffusion" in steps or "migrate" in steps:
+            out["diffusion"] = await full_request(be, "smoke1", te, d0, d0)
+            print("diffusion", json.dumps(out["diffusion"]), flush=True)
+        if "noise" in steps:
+            h = be._te_header("smoke-noise", "a small boat sails across a calm lake at sunset", 7)
+            h.update(regen_noise=False, return_latents_hash=True)
+            r1 = await be._job(te, "TE", h)
+            be._note_te("smoke-noise", te, r1)
+            be.req["smoke-noise"]["te"] = None
+            be.loc.pop(r1["out"]["key"], None)
+            be._ctl_send(te, {"op": "free", "keys": [r1["out"]["key"]]})
+            r2 = await be._job(te, "TE", be._te_header("smoke-noise2", "a small boat sails across a calm lake at sunset", 7))
+            be._note_te("smoke-noise2", te, r2)
+            await be._ensure_inputs("smoke-noise2", "DiT", d0)
+            hd = be._dit_header("smoke-noise2", d0, 0, "n0")
+            hd.update(stop_after_steps=1, return_latents_hash=True)
+            r3 = await be._job(d0, "DiT", hd)
+            be._note_dit("smoke-noise2", d0, r3)
+            out["noise"] = {"encoder_sha": r1.get("latents_sha"), "regenerated_sha": r3.get("latents_sha"),
+                            "identical": r1.get("latents_sha") == r3.get("latents_sha") and r1.get("latents_sha") is not None}
+            print("noise", json.dumps(out["noise"]), flush=True)
+            be._drop_request("smoke-noise2")
         if "migrate" in steps:
-            d1 = be._new_handle(raw_of(node0, [a.gpu1], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
-            await be._launch(d1)
-            jid = "smoke-mig.DiT.a0"
-            pause_sent = {}
-
-            def on_step(h, jid=jid):
-                if h["step"] >= 10 and not pause_sent:
-                    pause_sent["t"] = time.time()
-                    be._send(d0, [json.dumps({"op": "pause", "job": jid}).encode()])
-            p0 = time.time()
-            paused = await be._start_job(d0, "DiT", {"request_id": "smoke-mig", "fields": te_out["header"]["fields"], "start_step": 0},
-                                         base=te_out["frames"], job_id=jid, on_step=on_step)
-            p1 = time.time()
-            if paused["header"]["op"] != "paused":
-                raise RuntimeError("DiT did not pause")
-            k = int(paused["header"]["step"])
-            resumed = await be._job(d1, "DiT", {"request_id": "smoke-mig", "fields": te_out["header"]["fields"], "start_step": k,
-                                                "sched_scalars": paused["header"]["sched_scalars"]},
-                                    base=te_out["frames"], extra=paused["frames"])
-            p2 = time.time()
-            vae2 = await be._job(d1, "VAE", {"request_id": "smoke-mig", "fields": resumed["header"]["fields"]}, base=resumed["frames"])
-            out["migrate"] = {"paused_at_step": k, "pause_latency_s": p1 - pause_sent.get("t", p1), "first_part_s": p1 - p0,
-                              "resumed_part_s": p2 - p1, "state_bytes": sum(len(bytes(f)) for f in paused["frames"][1:]),
-                              "sha256": vae2["header"]["sha256"], "same_video_as_uninterrupted": vae2["header"]["sha256"] == out["diffusion"]["sha256"]}
+            out["migrate"] = await full_request(be, "smoke2", te, d0, d1, pause_at=10, resume_on=d1)
+            out["migrate"]["same_video_as_uninterrupted"] = out["migrate"]["sha256"] == out["diffusion"]["sha256"]
+            out["migrate"]["cross_machine"] = node0 != node1
             print("migrate", json.dumps(out["migrate"]), flush=True)
-            await be._retire_worker(d1)
-        await asyncio.gather(be._retire_worker(te), be._retire_worker(d0))
+        await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, d0, d1)))
     if "pe" in steps:
         w1 = be._new_handle(raw_of(node0, [a.gpu0], "PE_TP1_Only", 1, ["PE"]))
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))
@@ -116,7 +159,7 @@ async def run(a, cluster):
                     if abort_after and got >= abort_after:
                         await be._abort_pe(w, rid)
                         abort_after = None
-            return got, list(out_ids)[:got], first - t0 if first else None, time.time() - t0
+            return got, list(out_ids)[:got], (first - t0) if first else None, time.time() - t0
         g, toks, ttft, dur = await stream(w1, ids, 64, "smoke-pe-1")
         out["pe"] = {"tokens": g, "ttft_s": ttft, "total_s": dur, "tpot_s": (dur - ttft) / max(1, g - 1)}
         g2, toks2, _, _ = await stream(w1, ids, 64, "smoke-pe-2", abort_after=16)
@@ -124,7 +167,7 @@ async def run(a, cluster):
         out["pe_migrate"] = {"before_abort": g2, "after_reprefill": g3, "total": g2 + g3, "reprefill_ttft_s": ttft3,
                              "ok": g2 + g3 == 64 and 0 < g2 < 64}
         print("pe", json.dumps(out["pe"]), "pe_migrate", json.dumps(out["pe_migrate"]), flush=True)
-        await asyncio.gather(be._retire_worker(w1), be._retire_worker(w2))
+        await asyncio.gather(be._retire_worker(w1, evacuate=False), be._retire_worker(w2, evacuate=False))
     await be.stop_all()
     out["finished"] = time.time()
     return out
@@ -134,7 +177,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cluster", required=True)
     ap.add_argument("--pipeline", default="HY_W21")
-    ap.add_argument("--steps", default="agents,diffusion,migrate,pe")
+    ap.add_argument("--steps", default="agents,diffusion,noise,migrate,pe")
+    ap.add_argument("--node0", default=None)
+    ap.add_argument("--node1", default=None)
     ap.add_argument("--gpu0", type=int, default=0)
     ap.add_argument("--gpu1", type=int, default=1)
     ap.add_argument("--out", default="/tmp/pave_ae")
@@ -148,7 +193,7 @@ def main(argv=None):
         loop.run_until_complete(RealBackend.shutdown_all())
     path = Path(a.out) / f"smoke_{time.strftime('%Y%m%d_%H%M%S')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(res, indent=1))
+    path.write_text(json.dumps(res, indent=1, default=str))
     print("wrote", path)
 
 

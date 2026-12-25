@@ -1,20 +1,27 @@
 """RealBackend: workers on GPUs.
 
-Placement -> worker process (started through the node agent):
+Placement -> worker process (started through the node agent, bound to its GPU's NUMA node):
   PE_TP1_Only / PE_TP2_Only      SGLang server (cuda graphs for batch size 1, one running request, no prefix cache)
   DiT_VAE_Comb_SP1_Only          diffusion worker, role dit_vae (DiT and VAE lanes on one GPU)
   DiT_SP1_Only                   diffusion worker, role denoiser
-  TE_CPU                         diffusion worker, role encoder, on the CPU of cluster["cpu_te_node"]
+  TE_CPU                         diffusion worker, role encoder, on dedicated cores of cluster["cpu_te_node"]
 
-Request data path, all through the orchestrator (tensors forwarded as raw frames, no pickling):
-  PE  : random input token ids (seeded by request id) of the listed length; greedy decoding; exactly the listed
-        rewrite length (min = max new tokens, EOS ignored); streamed token counts are the progress. A migrated
-        request is aborted and re-prefilled elsewhere with its prompt plus the tokens it already produced.
-  TE  : encodes the rewritten prompt -> prompt embeddings, initial latents, timesteps.
-  DiT : denoises; reports each finished step; on pause returns latents + multistep solver state at the step boundary.
-  VAE : decodes; returns the SHA-256 of the video's uint8 frames; the first few requests also save an mp4.
+Control plane (this process): small JSON messages. Data plane (workers/dataplane.py): every worker has a pinned
+shared-memory pool; the backend tracks where each request's tensors are and moves them worker -> worker
+(same machine: memcpy between pools; across machines: RDMA, or TCP into the pinned pool).
+  - Moves start when a request enters a lane's queue (prefetch), so they overlap with its queueing.
+  - A lane is free as soon as its compute finished; staging and moves never add to its busy time.
+  - Before a converted worker is stopped, any request data it still holds is moved to the request's next worker
+    (or another worker on the same machine).
+  - TE output: prompt embeddings only. The negative-prompt embeddings are the same for every request and are cached
+    once per DiT worker; the initial noise is regenerated on the DiT worker from the request's seed (identical).
+  - DiT output consumed by the VAE lane of the same worker stays on the GPU.
 
-Every job is logged with orchestrator and worker wall times (backend/jobs.jsonl) next to the engine journal.
+PE: random input token ids (seeded by request id) of the listed length; greedy; exactly the listed rewrite length
+(min = max new tokens, EOS ignored); streamed token counts are the progress. A migrated request is aborted and
+re-prefilled elsewhere with its prompt plus the tokens it already produced, asking for exactly the rest.
+
+Every job, move, launch and retirement is logged with wall times (backend/jobs.jsonl).
 """
 from __future__ import annotations
 
@@ -31,28 +38,15 @@ import zmq.asyncio
 
 from pave_sim.osdi.run import PIPELINES
 
-from ..workers.codec import header_of
 from .base import Backend
 
 TEMPLATE_ROLE = {"DiT_VAE_Comb_SP1_Only": "dit_vae", "DiT_SP1_Only": "denoiser", "TE_CPU": "encoder"}
 PE_TEMPLATES = {"PE_TP1_Only": 1, "PE_TP2_Only": 2}
 GENERATOR_KEY = {"wan2.1-t2v-1.3b": "W21", "wan2.2-ti2v-5b": "W22"}
+_ids = itertools.count()
 
 
-def merge_frames(*messages: list, header: dict) -> list:
-    """Concatenate the tensor frames of several packed messages under one new header."""
-    specs, lens, payload = [], {}, []
-    for frames in messages:
-        if not frames:
-            continue
-        h = header_of(frames)
-        specs += h.get("tensors", [])
-        lens.update(h.get("list_lengths", {}))
-        payload += list(frames[1:])
-    return [json.dumps(dict(header, tensors=specs, list_lengths=lens)).encode()] + payload
-
-
-def input_ids(seed: int, request_id: int, n: int) -> list[int]:
+def input_ids(seed: int, request_id, n: int) -> list[int]:
     rng = random.Random(f"pave-ae-{seed}-{request_id}")
     return [rng.randrange(1000, 30000) for _ in range(n)]
 
@@ -64,7 +58,6 @@ class AgentClient:
         self.sock.setsockopt(zmq.LINGER, 0)
         self.sock.connect(self.addr)
         self.pending: dict[int, asyncio.Future] = {}
-        self.ids = itertools.count()
         self.reader = None
 
     def start(self):
@@ -72,14 +65,13 @@ class AgentClient:
 
     async def _read(self):
         while True:
-            raw = await self.sock.recv()
-            m = json.loads(raw)
+            m = json.loads(await self.sock.recv())
             fut = self.pending.pop(m.get("msg_id"), None)
             if fut is not None and not fut.done():
                 fut.set_result(m)
 
     async def call(self, op: str, timeout: float = 600.0, **kw) -> dict:
-        mid = next(self.ids)
+        mid = next(_ids)
         fut = asyncio.get_running_loop().create_future()
         self.pending[mid] = fut
         await self.sock.send(json.dumps({"op": op, "msg_id": mid, **kw}).encode())
@@ -97,6 +89,7 @@ class WorkerHandle:
         self.ready = asyncio.get_event_loop().create_future()
         self.spawn_reply = None
         self.ready_info = None
+        self.data = None                  # data-plane descriptor (diffusion workers)
         self.active_jobs: set[str] = set()
         self.alive = True
         self.physical_uid = None
@@ -105,7 +98,7 @@ class WorkerHandle:
 class RealBackend(Backend):
     name = "real"
     pool: dict = {}            # placement key -> WorkerHandle, reused across runs in one process
-    shared: dict = {}          # ctx, router, agents (process-wide)
+    shared: dict = {}          # ctx, router, agents, handles, ctl futures (process-wide)
 
     def __init__(self, clock, cluster: dict, out_dir: Path, pipeline: str):
         super().__init__(clock)
@@ -114,25 +107,30 @@ class RealBackend(Backend):
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.pipeline = pipeline
         self.P = PIPELINES[pipeline]
-        from ..experiment import settings_file
-        st = settings_file()
         self.seed = int(cluster.get("prompt_seed", 0))
         video = dict(cluster.get("video", {}).get(GENERATOR_KEY[self.P["generator"]], {}))
         self.video = {"height": 480, "width": 832, "num_frames": 81, "num_inference_steps": 50, **video}
         self.models = cluster["models"]
+        self.model_paths: dict[str, str] = {}
+        self.regen_noise = bool(cluster.get("regen_noise", True))
+        self.cache_const = bool(cluster.get("cache_const", True))
         self.by_physical: dict[str, WorkerHandle] = {}
         self.tasks: set[asyncio.Task] = set()
-        self.data: dict[int, dict] = {}            # per request: pe_ids, pe_text, te, dit, resume
-        self.jobs: dict[str, dict] = {}            # job id -> state
+        self.req: dict[int, dict] = {}             # per request: pe_ids, pe_text, fields, keys
+        self.loc: dict[str, dict] = {}             # data key -> {"worker", "size", "manifest", "moving"}
+        self.const_meta = RealBackend.shared.setdefault("const_meta", {})   # const key -> {"size", "manifest"} (kept across runs)
+        self.const_at = RealBackend.shared.setdefault("const_at", {})       # const key -> ids of workers holding it
+        self.jobs: dict[str, dict] = {}
         self.joblog = open(self.out_dir / "jobs.jsonl", "a")
         self.samples_left = int(cluster.get("save_samples", 3))
-        self.hashes: dict[int, str] = {}
+        self.hashes: dict = {}
         self.errors: list[dict] = []
         self.launch_log: list[dict] = []
+        self.move_stats = {"moves": 0, "bytes": 0, "seconds": 0.0, "waited_s": 0.0}
         self.wall_t0 = None
         self.http = None
-        self.counts = {"pe": 0, "te": 0, "dit": 0, "vae": 0, "pause": 0, "launch": 0, "retire": 0, "reused": 0}
-        self.settings = st
+        self.pending_error = None
+        self.counts = {"pe": 0, "te": 0, "dit": 0, "vae": 0, "pause": 0, "launch": 0, "retire": 0, "reused": 0, "evacuated": 0}
 
     # ------------------------------------------------------------------ infrastructure
     async def _infra(self):
@@ -141,14 +139,13 @@ class RealBackend(Backend):
             sh["ctx"] = zmq.asyncio.Context()
             sh["router"] = sh["ctx"].socket(zmq.ROUTER)
             sh["router"].setsockopt(zmq.ROUTER_MANDATORY, 1)
-            port = int(self.cfg.get("orchestrator_port", 7200))
-            sh["router"].bind(f"tcp://*:{port}")
+            sh["router"].bind(f"tcp://*:{int(self.cfg.get('orchestrator_port', 7200))}")
             sh["agents"] = {}
             for node, n in self.cfg["nodes"].items():
                 ac = AgentClient(sh["ctx"], n["host"], int(n.get("agent_port", 7100)))
                 ac.start()
                 sh["agents"][node] = ac
-            sh["inbox_task"] = None
+            sh["handles"], sh["ctl"] = {}, {}
         if sh.get("inbox_task") is None or sh["inbox_task"].done():
             sh["inbox_task"] = asyncio.ensure_future(self._router_loop())
         sh["backend"] = self
@@ -162,6 +159,9 @@ class RealBackend(Backend):
             return self.cfg["cpu_te_node"]
         return self.cfg.get("node_alias", {}).get(node, node)
 
+    def ncfg(self, node) -> dict:
+        return self.cfg["nodes"][node]
+
     def agent(self, node) -> AgentClient:
         return RealBackend.shared["agents"][node]
 
@@ -172,7 +172,7 @@ class RealBackend(Backend):
     def _log(self, **rec):
         rec["wall"] = time.time()
         rec["tick"] = self.clock.now_tick() if self.wall_t0 is not None else None
-        self.joblog.write(json.dumps(rec) + "\n")
+        self.joblog.write(json.dumps(rec, default=str) + "\n")
 
     def _spawn(self, coro):
         task = asyncio.ensure_future(coro)
@@ -188,26 +188,52 @@ class RealBackend(Backend):
             self.fail(exc)
 
     def check(self) -> None:
-        exc = getattr(self, "pending_error", None)
-        if exc is not None:
-            raise RuntimeError(f"real backend failed: {exc!r}") from exc
+        if self.pending_error is not None:
+            raise RuntimeError(f"real backend failed: {self.pending_error!r}") from self.pending_error
 
     def fail(self, exc):
-        """A worker or job failed: the run cannot be trusted; stop the engine loop with the error."""
+        self.pending_error = exc
         eng = self.engine
         if eng is not None and getattr(eng, "_waiter", None) is not None and not eng._waiter.done():
-            eng._waiter.set_exception(exc if isinstance(exc, BaseException) else RuntimeError(str(exc)))
-        self.pending_error = exc
+            eng._waiter.set_result(None)        # wake the loop; check() raises
+
+    # ------------------------------------------------------------------ weights in host memory
+    async def stage_weights(self):
+        """Copy each model this pipeline uses into /dev/shm on every node (once; kept across runs)."""
+        if not self.cfg.get("weights_in_shm", True):
+            self.model_paths = {k: v["path"] for k, v in self.models.items()}
+            return
+        needed = {self.P["pe_model"], self.P["generator"]}
+        for name in needed:
+            m = self.models[name]
+            reps = await asyncio.gather(*(self.agent(n).call("stage_weights", timeout=7200, src=m["path"],
+                                                               name=name.replace("/", "_")) for n in self.cfg["nodes"]))
+            paths = {r["path"] for r in reps}
+            if len(paths) != 1:
+                raise RuntimeError(f"weights staged at different paths: {paths}")
+            self.model_paths[name] = paths.pop()
+            self._log(kind="weights_staged", model=name, path=self.model_paths[name], copied=[r["copied"] for r in reps],
+                      seconds=[r["seconds"] for r in reps], bytes=reps[0]["bytes"])
 
     # ------------------------------------------------------------------ worker launch / retire
+    def _fake(self, seconds: float) -> float | None:
+        """Fake-worker test: stage time in wall seconds at the scaled clock's speed (None on real workers)."""
+        sp = self.cfg.get("fake_speed")
+        return seconds / float(sp) if sp else None
+
     def _command(self, w: WorkerHandle, port: int) -> list[str]:
         py = self.cfg.get("python", "python3")
+        mod = self.cfg.get("module_prefix", "sglang.pave_ae")
         raw = w.raw
+        n = self.ncfg(w.node)
+        if raw["template"] in PE_TEMPLATES and self.cfg.get("fake_speed"):
+            return [py, "-m", f"{mod}.tests.fake_pe", "--port", str(port)]
         if raw["template"] in PE_TEMPLATES:
             m = self.models[self.P["pe_model"]]
             tp = PE_TEMPLATES[raw["template"]]
-            argv = [py, "-m", "sglang.launch_server", "--model-path", m["path"], "--tp-size", str(tp), "--host", "0.0.0.0",
-                    "--port", str(port), "--cuda-graph-max-bs", "1", "--max-running-requests", "1", "--disable-radix-cache",
+            argv = [py, "-m", "sglang.launch_server", "--model-path", self.model_paths.get(self.P["pe_model"], m["path"]),
+                    "--tp-size", str(tp), "--host", "0.0.0.0", "--port", str(port),
+                    "--cuda-graph-max-bs", "1", "--max-running-requests", "1", "--disable-radix-cache",
                     "--stream-interval", "1", "--context-length", str(m.get("context_length", 4096)),
                     "--mem-fraction-static", str(m.get("mem_fraction_static", 0.85)), "--log-level", "warning"]
             return argv + [str(x) for x in m.get("extra_args", [])]
@@ -216,13 +242,19 @@ class RealBackend(Backend):
             raise NotImplementedError(f"template {raw['template']} (multi-GPU DiT) is not supported by the real backend yet")
         m = self.models[self.P["generator"]]
         orch = f"tcp://{self.cfg['orchestrator_host']}:{int(self.cfg.get('orchestrator_port', 7200))}"
-        argv = [py, "-m", "sglang.pave_ae.workers.diffusion", "--worker-id", w.id, "--orchestrator", orch, "--role", role,
-                "--model-path", m["path"], "--out-dir", str(self.cfg.get("sample_dir", "/tmp/pave_ae/samples")),
-                "--master-port", str(port + 1)]
+        argv = [py, "-m", f"{mod}.workers.diffusion", "--worker-id", w.id, "--orchestrator", orch, "--role", role,
+                "--model-path", self.model_paths.get(self.P["generator"], m["path"]),
+                "--out-dir", str(self.cfg.get("sample_dir", "/tmp/pave_ae/samples")), "--master-port", str(port + 1),
+                "--host-id", w.node, "--data-host", n.get("data_ip", n["host"]),
+                "--transport", self.cfg.get("transport", "auto"), "--pool-mb", str(self.cfg.get("pool_mb", 2048))]
+        if n.get("ib_device"):
+            argv += ["--ib-device", n["ib_device"]]
         if role == "encoder" and self.cfg.get("te_cpu_threads"):
             argv += ["--cpu-threads", str(self.cfg["te_cpu_threads"])]
         if m.get("server_args"):
             argv += ["--server-args-json", json.dumps(m["server_args"])]
+        if self.cfg.get("fake_speed"):
+            argv += ["--fake"]
         return argv + [str(x) for x in m.get("extra_args", [])]
 
     async def _launch(self, w: WorkerHandle) -> dict:
@@ -230,19 +262,23 @@ class RealBackend(Backend):
         port = (await ag.call("free_port"))["port"]
         w.port = port
         argv = self._command(w, port)
-        env = dict(self.cfg.get("env", {}))
+        cpus = self.cfg.get("te_cpus") if w.kind == "encoder" else None
+        exclude = self.cfg.get("te_cpus") if (w.kind != "encoder" and w.node == self.cfg.get("cpu_te_node")) else None
         t_req = time.time()
-        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=env, log=f"{w.id}.log")
+        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=dict(self.cfg.get("env", {})),
+                            log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)
         w.spawn_reply = rep
         if w.kind == "pe":
-            w.url = f"http://{self.cfg['nodes'][w.node]['host']}:{port}"
+            w.url = f"http://{self.ncfg(w.node).get('data_ip', self.ncfg(w.node)['host'])}:{port}"
             await self._wait_http(w)
             w.ready_info = {"t": time.time()}
         else:
             w.ready_info = await asyncio.wait_for(asyncio.shield(w.ready), float(self.cfg.get("ready_timeout_s", 1800)))
+            w.data = w.ready_info["data"]
         rec = {"worker": w.id, "node": w.node, "template": w.raw["template"], "gpus": w.raw["gpu_ids"], "t_request": t_req,
-               "t_spawn": rep["spawn_t"], "waited_for_gpus_s": rep.get("waited_for_gpus_s"), "t_ready": time.time(),
-               "startup_s": time.time() - rep["spawn_t"], "worker_load_s": (w.ready_info or {}).get("load_s")}
+               "t_spawn": rep["spawn_t"], "waited_for_gpus_s": rep.get("waited_for_gpus_s"), "binding": rep.get("binding"),
+               "t_ready": time.time(), "startup_s": time.time() - rep["spawn_t"],
+               "worker_load_s": (w.ready_info or {}).get("load_s"), "data": (w.data or {}).get("transport")}
         self.launch_log.append(rec)
         self._log(kind="worker_ready", **rec)
         return rec
@@ -257,9 +293,9 @@ class RealBackend(Backend):
             try:
                 async with self.http.get(w.url + "/health", timeout=2) as r:
                     if r.status == 200:
-                        payload = {"input_ids": [1000, 1001, 1002, 1003], "stream": False,
-                                   "sampling_params": {"temperature": 0.0, "max_new_tokens": 4, "ignore_eos": True}}
-                        async with self.http.post(w.url + "/generate", json=payload, timeout=600) as g:
+                        body = {"input_ids": [1000, 1001, 1002, 1003], "stream": False,
+                                "sampling_params": {"temperature": 0.0, "max_new_tokens": 4, "ignore_eos": True}}
+                        async with self.http.post(w.url + "/generate", json=body, timeout=600) as g:
                             if g.status == 200:
                                 return
             except Exception:
@@ -267,30 +303,33 @@ class RealBackend(Backend):
             await asyncio.sleep(0.25)
         raise TimeoutError(f"PE server {w.id} not ready")
 
-    async def _retire_worker(self, w: WorkerHandle):
+    async def _retire_worker(self, w: WorkerHandle, evacuate: bool = True):
         w.alive = False
         for k, v in list(RealBackend.pool.items()):
             if v is w:
                 del RealBackend.pool[k]
-        rep = await self.agent(w.node).call("kill", id=w.id, timeout=15)
-        self._log(kind="worker_retired", worker=w.id, **{k: rep.get(k) for k in ("exit_code", "kill_s", "lived_s")})
+        if evacuate and w.kind in ("dit_vae", "denoiser", "encoder"):
+            await self._evacuate(w)
+        rep = await self.agent(w.node).call("kill", id=w.id, timeout=float(self.cfg.get("kill_grace_s", 2.0)))
+        for c in self.const_at.values():
+            c.discard(w.id)
+        self._log(kind="worker_retired", worker=w.id, **{k: rep.get(k) for k in ("exit_code", "kill_s", "lived_s", "shm_removed")})
 
     def _new_handle(self, raw) -> WorkerHandle:
         kind = "pe" if raw["template"] in PE_TEMPLATES else TEMPLATE_ROLE.get(raw["template"], "unsupported")
         node = self.node_of(raw)
         gid = "cpu" if not raw["gpu_ids"] else "g" + "_".join(str(g) for g in raw["gpu_ids"])
-        wid = f"{node}.{gid}.{raw['template']}.{int(time.time() * 1000) % 10**9}"
+        wid = f"{node}.{gid}.{raw['template']}.{next(_ids)}.{int(time.time() * 1000) % 10**8}"
         w = WorkerHandle(self.key_of(raw), raw, node, kind, wid)
-        RealBackend.shared.setdefault("handles", {})[wid] = w
+        RealBackend.shared["handles"][wid] = w
         return w
 
     async def start(self, physicals) -> None:
         await self._infra()
-        want = {}
-        for p in physicals:
-            want[self.key_of(p.raw)] = p
+        await self.stage_weights()
+        want = {self.key_of(p.raw): p for p in physicals}
         stale = [w for k, w in RealBackend.pool.items() if k not in want]
-        await asyncio.gather(*(self._retire_worker(w) for w in stale))
+        await asyncio.gather(*(self._retire_worker(w, evacuate=False) for w in stale))
         launches = []
         for key, p in want.items():
             w = RealBackend.pool.get(key)
@@ -298,116 +337,277 @@ class RealBackend(Backend):
                 self.counts["reused"] += 1
             else:
                 if w is not None:
-                    await self._retire_worker(w)
+                    await self._retire_worker(w, evacuate=False)
                 w = self._new_handle(p.raw)
                 RealBackend.pool[key] = w
                 launches.append(self._launch(w))
             w.physical_uid = p.uid
             self.by_physical[p.uid] = w
         await asyncio.gather(*launches)
+        await self._free_everything()
         await self._warmup(physicals)
-        for node in self.cfg["nodes"]:
-            await self.agent(node).call("gpu_sampler_start", path=os.path.join(self.cfg.get("agent_log_dir", "/tmp/pave_ae/agent"),
-                                                                              f"gpu_{self.out_dir.parent.name}.csv"),
-                                        interval_ms=int(self.cfg.get("gpu_sample_ms", 1000)))
+        if int(self.cfg.get("gpu_sample_ms", 0)) > 0:      # functional demos only: sampling stays off in timed runs
+            for node in self.cfg["nodes"]:
+                await self.agent(node).call("gpu_sampler_start", interval_ms=int(self.cfg["gpu_sample_ms"]),
+                                            path=os.path.join(self.cfg.get("agent_log_dir", "/tmp/pave_ae/agent"),
+                                                              f"gpu_{self.out_dir.parent.name}.csv"))
+
+    async def _free_everything(self):
+        """Reused workers may still hold data of the previous run."""
+        for w in set(self.by_physical.values()):
+            if w.kind != "pe":
+                self._ctl_send(w, {"op": "free", "keys": ["*"]})
+        self.loc.clear()
 
     async def _warmup(self, physicals):
-        """One short request through every lane (not timed): catches broken workers before time zero."""
+        """One short request through every lane before time zero (not timed): catches broken workers early."""
         ws = [self.by_physical[p.uid] for p in physicals]
         te = next(w for w in ws if w.kind == "encoder")
-        te_out = await self._job(te, "TE", {"request_id": "warmup", "prompt": "a cat walks on the grass", "seed": 0, **self.video})
+        rid = f"warmup{next(_ids)}"
+        res = await self._job(te, "TE", self._te_header(rid, "a cat walks on the grass", 0))
+        self._note_te(rid, te, res)
+        t0 = time.time()
         for w in ws:
-            if w.kind == "pe":
+            if w.kind not in ("denoiser", "dit_vae"):
                 continue
-            if w.kind in ("denoiser", "dit_vae"):
-                paused = await self._job(w, "DiT", {"request_id": "warmup", "fields": te_out["header"]["fields"], "start_step": 0,
-                                                    "stop_after_steps": 2}, base=te_out["frames"])
-                if w.kind == "dit_vae":
-                    lat = [f for f in paused["frames"]]
-                    await self._job(w, "VAE", {"request_id": "warmup", "fields": te_out["header"]["fields"]},
-                                    base=self._as_latents(lat))
-        self._log(kind="warmup_done")
-
-    def _as_latents(self, paused_frames: list) -> list:
-        """Paused DiT message -> message holding only its latents, renamed to `latents`."""
-        h = header_of(paused_frames)
-        specs, frames = [], []
-        for spec, f in zip(h["tensors"], paused_frames[1:]):
-            if spec["name"] == "__resume_latents__":
-                specs.append(dict(spec, name="latents"))
-                frames.append(f)
-        return [json.dumps({"tensors": specs, "list_lengths": {}}).encode()] + frames
+            await self._ensure_inputs(rid, "DiT", w)
+            h = self._dit_header(rid, w, start=0, attempt=f"w{next(_ids)}")
+            h["stop_after_steps"] = 2
+            res = await self._job(w, "DiT", h)
+            self._note_dit(rid, w, res)
+            skey = res["out"]["key"]
+            if w.kind == "dit_vae":      # decode the 2-step latents: same shapes as a real decode
+                await self._job(w, "VAE", {"request_id": rid, "fields": self.req[rid]["fields"],
+                                           "inputs": [{"key": skey, "manifest": res["out"]["manifest"], "free": "always",
+                                                       "rename": {"__resume_latents__": "latents"}, "only": ["latents"]}]})
+            else:
+                self._ctl_send(w, {"op": "free", "keys": [skey]})
+            self.loc.pop(skey, None)
+            self.req[rid]["resume"] = None
+        self._drop_request(rid)
+        self._log(kind="warmup_done", seconds=time.time() - t0)
 
     def mark_run_start(self) -> None:
         super().mark_run_start()
         self.wall_t0 = time.time()
         self._log(kind="run_start")
 
-    # ------------------------------------------------------------------ diffusion job plumbing
+    # ------------------------------------------------------------------ worker messages
     async def _router_loop(self):
         router = RealBackend.shared["router"]
         while True:
-            frames = await router.recv_multipart(copy=False)
-            ident = bytes(frames[0].buffer).decode()
-            body = frames[1:]
-            h = json.loads(bytes(body[0].buffer))
-            be = RealBackend.shared.get("backend")
-            w = RealBackend.shared.get("handles", {}).get(ident)
-            if h["op"] == "ready":
+            ident, raw = await router.recv_multipart()
+            ident = ident.decode()
+            h = json.loads(raw)
+            sh = RealBackend.shared
+            w = sh["handles"].get(ident)
+            op = h.get("op")
+            if op == "ready":
                 if w is not None and not w.ready.done():
                     w.ready.set_result(h)
                 continue
-            if h["op"] == "pong":
-                fut = RealBackend.shared.setdefault("pongs", {}).pop(ident, None)
+            if op in ("alloc_ok", "pushed", "pong"):
+                fut = sh["ctl"].pop(h.get("msg") if op != "pong" else f"pong:{ident}", None)
                 if fut is not None and not fut.done():
                     fut.set_result(h)
                 continue
+            be = sh.get("backend")
             if be is not None:
-                be._on_worker_message(w, h, [body[0]] + list(body[1:]))
+                be._on_worker_message(w, h)
 
-    def _send(self, w: WorkerHandle, frames: list):
+    def _ctl_send(self, w: WorkerHandle, msg: dict):
         router = RealBackend.shared["router"]
-        asyncio.ensure_future(router.send_multipart([w.id.encode()] + frames, copy=False))
+        asyncio.ensure_future(router.send_multipart([w.id.encode(), json.dumps(msg).encode()]))
 
-    def _start_job(self, w: WorkerHandle, lane: str, header: dict, base: list | None = None, extra: list | None = None,
-                   job_id: str | None = None, on_step=None) -> asyncio.Future:
-        """Send a job now; the returned future resolves with the worker's done/paused message."""
-        jid = job_id or f"{header['request_id']}.{lane}.{next(_job_ids)}"
+    async def _ctl(self, w: WorkerHandle, op: str, timeout: float = 120.0, **kw) -> dict:
+        mid = f"m{next(_ids)}"
+        fut = asyncio.get_running_loop().create_future()
+        RealBackend.shared["ctl"][mid] = fut
+        self._ctl_send(w, {"op": op, "msg": mid, **kw})
+        rep = await asyncio.wait_for(fut, timeout)
+        if rep.get("error"):
+            raise RuntimeError(f"{op} on {w.id} failed: {rep['error']}\n{rep.get('trace', '')}")
+        return rep
+
+    def _start_job(self, w: WorkerHandle, lane: str, header: dict, job_id: str | None = None, on_step=None) -> asyncio.Future:
+        jid = job_id or f"{header['request_id']}.{lane}.{next(_ids)}"
         fut = asyncio.get_running_loop().create_future()
         self.jobs[jid] = {"future": fut, "worker": w, "lane": lane, "on_step": on_step, "t_send": time.time()}
         w.active_jobs.add(jid)
 
         def cleanup(_):
             w.active_jobs.discard(jid)
-            self.jobs.pop(jid, None)
         fut.add_done_callback(cleanup)
-        msg = merge_frames(base or [], extra or [], header=dict(header, op="run", job=jid, lane=lane))
-        self._send(w, msg)
+        self._ctl_send(w, dict(header, op="run", job=jid, lane=lane))
         return fut
 
-    async def _job(self, w: WorkerHandle, lane: str, header: dict, base: list | None = None, extra: list | None = None,
-                   job_id: str | None = None, on_step=None) -> dict:
-        return await self._start_job(w, lane, header, base, extra, job_id, on_step)
+    async def _job(self, w, lane, header, job_id=None, on_step=None) -> dict:
+        return await self._start_job(w, lane, header, job_id, on_step)
 
-    def _on_worker_message(self, w, h, frames):
+    def _on_worker_message(self, w, h):
+        op = h.get("op")
+        if op == "video":
+            self.hashes[h["request_id"]] = h["sha256"]
+            self._log(kind="video", request=h["request_id"], sha256=h["sha256"], sample=h.get("sample"))
+            return
         job = self.jobs.get(h.get("job"))
         if job is None:
             return
-        if h["op"] == "step":
+        if op == "step":
             if job["on_step"] is not None:
                 job["on_step"](h)
             return
-        if h["op"] == "error":
+        self.jobs.pop(h["job"], None)
+        if op == "error":
             job["future"].set_exception(RuntimeError(f"worker {w.id if w else '?'} {h.get('lane')}: {h.get('error')}\n{h.get('trace')}"))
+        elif not job["future"].done():
+            h["t_recv"] = time.time()
+            job["future"].set_result(h)
+
+    # ------------------------------------------------------------------ data locations and moves
+    def _keys_for(self, rid, stage) -> list[str]:
+        r = self.req.get(rid, {})
+        if stage == "DiT":
+            keys = [k for k in (r.get("te"), r.get("resume")) if k]
+            return keys
+        if stage == "VAE":
+            return [r["dit"]] if r.get("dit") else []
+        return []
+
+    async def _move(self, key: str, dest: WorkerHandle):
+        info = self.loc.get(key)
+        if info is None:
+            raise RuntimeError(f"no location for {key}")
+        while info.get("moving") is not None:
+            await info["moving"]
+        if info["worker"] is dest:
             return
-        if not job["future"].done():
-            job["future"].set_result({"header": h, "frames": frames, "t_recv": time.time()})
+        fut = asyncio.get_running_loop().create_future()
+        info["moving"] = fut
+        try:
+            src = info["worker"]
+            t0 = time.time()
+            off = (await self._ctl(dest, "alloc", key=key, size=info["size"]))["offset"]
+            res = await self._ctl(src, "push", timeout=600, key=key, dest=dest.data, dest_offset=off, free_after=True)
+            info["worker"] = dest
+            self.move_stats["moves"] += 1
+            self.move_stats["bytes"] += res["bytes"]
+            self.move_stats["seconds"] += res["seconds"]
+            self._log(kind="move", key=key, src=src.id, dst=dest.id, bytes=res["bytes"], how=res["how"],
+                      push_s=res["seconds"], total_s=time.time() - t0)
+        finally:
+            info["moving"] = None
+            fut.set_result(None)
+
+    async def _ensure_const(self, ckey: str, dest: WorkerHandle):
+        holders = self.const_at.setdefault(ckey, set())
+        if dest.id in holders:
+            return
+        lock = self.const_meta[ckey].setdefault("locks", {}).setdefault(dest.id, asyncio.Lock())
+        async with lock:
+            if dest.id in holders:
+                return
+            hs = [RealBackend.shared["handles"][h] for h in holders if RealBackend.shared["handles"][h].alive]
+            src = next((h for h in hs if h.node == dest.node), hs[0] if hs else None)
+            if src is None:
+                raise RuntimeError(f"no live holder of {ckey}")
+            meta = self.const_meta[ckey]
+            off = (await self._ctl(dest, "alloc", key=ckey, size=meta["size"]))["offset"]
+            res = await self._ctl(src, "push", key=ckey, dest=dest.data, dest_offset=off, free_after=False)
+            holders.add(dest.id)
+            self._log(kind="const_copy", key=ckey, src=src.id, dst=dest.id, bytes=res["bytes"], how=res["how"], push_s=res["seconds"])
+
+    async def _ensure_inputs(self, rid, stage, w: WorkerHandle):
+        t0 = time.time()
+        moves = [self._move(k, w) for k in self._keys_for(rid, stage)]
+        ckey = self.req.get(rid, {}).get("const")
+        if stage == "DiT" and ckey:
+            moves.append(self._ensure_const(ckey, w))
+        await asyncio.gather(*moves)
+        self.move_stats["waited_s"] += time.time() - t0
+
+    def on_queue_enter(self, lane, request_id) -> None:
+        """Prefetch: start moving the request's inputs to the worker of the lane it was just queued on."""
+        if lane.stage not in ("DiT", "VAE") or request_id not in self.req:
+            return
+        w = self.by_physical.get(lane.physical_uid)
+        if w is not None and w.data is not None:
+            self._spawn(self._ensure_inputs(request_id, lane.stage, w))
+
+    async def _evacuate(self, w: WorkerHandle):
+        """Move request data off a worker that is about to stop."""
+        mine = [k for k, v in self.loc.items() if v["worker"] is w]
+        for key in mine:
+            rid = int(key.split(":")[0]) if key.split(":")[0].isdigit() else None
+            dest = None
+            if rid is not None and rid in self.engine.requests:
+                owner = self.engine.requests[rid].owner
+                if owner is not None:
+                    dest = self.by_physical.get(self.engine.lanes[owner].physical_uid)
+            if dest is None or dest is w or dest.data is None:
+                cands = [x for x in set(self.by_physical.values()) if x is not w and x.alive and x.data is not None]
+                cands.sort(key=lambda x: (x.node != w.node, x.kind == "encoder"))
+                if not cands:
+                    raise RuntimeError(f"nowhere to move {key} before retiring {w.id}")
+                dest = cands[0]
+            await self._move(key, dest)
+            self.counts["evacuated"] += 1
+
+    def _drop_request(self, rid):
+        r = self.req.pop(rid, {})
+        for k in (r.get("te"), r.get("dit"), r.get("resume")):
+            info = self.loc.pop(k, None) if k else None
+            if info is not None and info["worker"].alive:
+                self._ctl_send(info["worker"], {"op": "free", "keys": [k]})
+
+    # ------------------------------------------------------------------ headers and bookkeeping per stage
+    def _te_header(self, rid, prompt, seed) -> dict:
+        return {"request_id": rid, "prompt": prompt, "seed": seed, **self.video, "out_key": f"{rid}:te",
+                "regen_noise": self.regen_noise, "cache_const": self.cache_const}
+
+    def _note_te(self, rid, w, res):
+        r = self.req.setdefault(rid, {"pe_ids": [], "pe_text": []})
+        out = res["out"]
+        self.loc[out["key"]] = {"worker": w, "size": out["size"], "manifest": out["manifest"], "moving": None}
+        r.update(te=out["key"], fields=res["fields"])
+        if res.get("const"):
+            c = res["const"]
+            self.const_meta.setdefault(c["key"], {"size": c["size"], "manifest": c["manifest"]})
+            self.const_at.setdefault(c["key"], set()).add(w.id)
+            r["const"] = c["key"]
+
+    def _dit_header(self, rid, w, start, attempt) -> dict:
+        r = self.req[rid]
+        inputs = [{"key": r["te"], "manifest": self.loc[r["te"]]["manifest"], "free": "done"}]
+        if r.get("const"):
+            inputs.append({"key": r["const"], "manifest": self.const_meta[r["const"]]["manifest"], "free": "never"})
+        h = {"request_id": rid, "fields": r["fields"], "start_step": start, "out_key": f"{rid}:dit",
+             "state_key": f"{rid}:resume:{attempt}"}
+        if start:
+            res = r["resume_hdr"]
+            inputs.append({"key": r["resume"], "manifest": self.loc[r["resume"]]["manifest"], "free": "always"})
+            h["sched_scalars"] = res["sched_scalars"]
+        h["inputs"] = inputs
+        return h
+
+    def _note_dit(self, rid, w, res):
+        r = self.req[rid]
+        for k in res.get("freed", []):
+            self.loc.pop(k, None)
+        if r.get("resume") in res.get("freed", []):
+            r["resume"] = None
+        out = res["out"]
+        self.loc[out["key"]] = {"worker": w, "size": out["size"], "manifest": out["manifest"], "moving": None}
+        if res["op"] == "paused":
+            r["resume"], r["resume_hdr"] = out["key"], res
+        else:
+            r["dit"], r["te"] = out["key"], None
+            r["dit_fields"] = res["fields"]
 
     # ------------------------------------------------------------------ engine interface
     def dispatch(self, lane, run, payload, seq):
         w = self.by_physical[lane.physical_uid]
-        stage = lane.stage
-        coro = {"PE": self._run_pe, "TE": self._run_te, "DiT": self._run_dit, "VAE": self._run_vae}[stage]
+        coro = {"PE": self._run_pe, "TE": self._run_te, "DiT": self._run_dit, "VAE": self._run_vae}[lane.stage]
         run.worker = {"worker": w.id, "pause": False, "pause_seq": None, "pause_payload": None}
         self._spawn(coro(w, lane, run, payload, seq))
 
@@ -417,10 +617,10 @@ class RealBackend(Backend):
         self.counts["pause"] += 1
         run.worker.update(pause=True, pause_seq=seq, pause_payload=dict(payload), pause_wall=time.time())
         w = self.by_physical[lane.physical_uid]
-        if lane.stage == "PE" and run.worker.get("rid"):
+        if lane.stage == "PE" and run.worker.get("rid") and run.worker.get("sent"):
             self._spawn(self._abort_pe(w, run.worker["rid"]))
         elif lane.stage == "DiT" and run.worker.get("job"):
-            self._send(w, [json.dumps({"op": "pause", "job": run.worker["job"]}).encode()])
+            self._ctl_send(w, {"op": "pause", "job": run.worker["job"]})
 
     def retire(self, physicals):
         for p in physicals:
@@ -448,20 +648,17 @@ class RealBackend(Backend):
         return bool(self.tasks)
 
     # ------------------------------------------------------------------ stages
-    def _req(self, run):
-        return self.engine.requests[run.request_id]
-
     async def _run_pe(self, w, lane, run, payload, seq):
         rid = run.request_id
-        req = self._req(run)
-        d = self.data.setdefault(rid, {"pe_ids": [], "pe_text": []})
+        req = self.engine.requests[rid]
+        d = self.req.setdefault(rid, {"pe_ids": [], "pe_text": []})
         if len(d["pe_ids"]) != run.initial_progress:
             raise RuntimeError(f"request {rid}: {len(d['pe_ids'])} tokens kept but engine says {run.initial_progress}")
-        n = run.target_progress - run.initial_progress
+        n = run.target_progress - run.initial_progress          # exactly the rest of the rewrite
         ids = input_ids(self.seed, rid, req.input_tokens) + d["pe_ids"]
         srv_rid = f"pave-{rid}-a{run.attempt_id}"
         run.worker["rid"] = srv_rid
-        if run.worker.get("pause"):          # migrated before it was sent: nothing generated here
+        if run.worker.get("pause"):          # migrated before it was sent: nothing produced here
             run.worker["done"] = True
             self.engine.post(self.clock.now_tick(), "boundary", {**run.worker["pause_payload"], "progress": run.initial_progress},
                              run.worker["pause_seq"])
@@ -469,9 +666,12 @@ class RealBackend(Backend):
         self.counts["pe"] += 1
         body = {"input_ids": ids, "rid": srv_rid, "stream": True,
                 "sampling_params": {"temperature": 0.0, "max_new_tokens": n, "min_new_tokens": n, "ignore_eos": True}}
+        if self.cfg.get("fake_speed"):
+            body["fake"] = {"ttft": self._fake(run.ttft_ticks / 1e9), "tpot": self._fake(run.tpot_ticks / 1e9)}
         t_send = time.time()
         got, out_ids, text, meta, first_tok = 0, [], "", {}, None
         async with self.http.post(w.url + "/generate", json=body) as r:
+            run.worker["sent"] = True
             if r.status != 200:
                 raise RuntimeError(f"PE {w.id} HTTP {r.status}: {await r.text()}")
             async for line in r.content:
@@ -486,28 +686,32 @@ class RealBackend(Backend):
                 c = int(meta.get("completion_tokens", got))
                 if c > got:
                     got = c
-                    if first_tok is None:
-                        first_tok = time.time()
+                    first_tok = first_tok or time.time()
                     run.record(self.clock.now_tick(), run.initial_progress + got)
-                if run.worker.get("pause") and not run.worker.get("abort_resent"):
-                    run.worker["abort_resent"] = True     # the first abort may have reached the server before the request
-                    self._spawn(self._abort_pe(w, srv_rid))
                 out_ids = chunk.get("output_ids", out_ids)
                 text = chunk.get("text", text)
-        d["pe_ids"] += list(out_ids)[:got]
+                if run.worker.get("pause") and not run.worker.get("abort_sent"):
+                    run.worker["abort_sent"] = True
+                    self._spawn(self._abort_pe(w, srv_rid))
+        kept = list(out_ids)[:got]
+        if len(kept) != got:
+            raise RuntimeError(f"request {rid}: server reported {got} tokens but returned {len(kept)} ids")
+        d["pe_ids"] += kept
         d["pe_text"].append(text)
-        fr = (meta.get("finish_reason") or {})
         self._log(kind="job", stage="PE", request=rid, attempt=run.attempt_id, worker=w.id, tokens=got, target=n,
-                  input_len=len(ids), t_send=t_send, t_first_token=first_tok, t_end=time.time(), finish=fr,
-                  paused=run.worker["pause"])
+                  input_len=len(ids), t_send=t_send, t_first_token=first_tok, t_end=time.time(),
+                  finish=meta.get("finish_reason"), paused=run.worker["pause"])
         run.worker["done"] = True
         if got >= n:
+            import hashlib
+            self._log(kind="pe_tokens", request=rid, tokens=len(d["pe_ids"]), attempts=len(d["pe_text"]),
+                      sha256=hashlib.sha256(json.dumps(d["pe_ids"]).encode()).hexdigest())
             self.engine.post(self.clock.now_tick(), "completion", {**payload, "progress": run.target_progress}, seq)
         elif run.worker["pause"]:
             self.engine.post(self.clock.now_tick(), "boundary", {**run.worker["pause_payload"], "progress": run.initial_progress + got},
                              run.worker["pause_seq"])
         else:
-            raise RuntimeError(f"PE request {rid} ended after {got}/{n} tokens: {fr}")
+            raise RuntimeError(f"PE request {rid} ended after {got}/{n} tokens: {meta.get('finish_reason')}")
 
     async def _abort_pe(self, w, srv_rid):
         async with self.http.post(w.url + "/abort_request", json={"rid": srv_rid}) as r:
@@ -515,71 +719,72 @@ class RealBackend(Backend):
 
     async def _run_te(self, w, lane, run, payload, seq):
         rid = run.request_id
-        d = self.data.setdefault(rid, {"pe_ids": [], "pe_text": []})
+        d = self.req.setdefault(rid, {"pe_ids": [], "pe_text": []})
         prompt = "".join(d["pe_text"]) or " "
         self.counts["te"] += 1
-        res = await self._job(w, "TE", {"request_id": rid, "prompt": prompt, "seed": rid, **self.video})
-        d["te"] = res
-        h = res["header"]
-        self._log(kind="job", stage="TE", request=rid, attempt=run.attempt_id, worker=w.id, t_send=None,
-                  w_start=h.get("t_start"), w_end=h.get("t_end"), t_recv=res["t_recv"], prompt_chars=len(prompt))
+        h = self._te_header(rid, prompt, rid)
+        if self.cfg.get("fake_speed"):
+            h["fake_s"] = self._fake(run.duration_s)
+        res = await self._job(w, "TE", h)
+        self._note_te(rid, w, res)
+        self._log(kind="job", stage="TE", request=rid, attempt=run.attempt_id, worker=w.id, w_start=res.get("t_start"),
+                  w_end=res.get("t_end"), t_recv=res["t_recv"], prompt_chars=len(prompt), out_bytes=res["out"]["size"])
         run.worker["done"] = True
         self.engine.post(self.clock.now_tick(), "completion", {**payload, "progress": 1}, seq)
 
     async def _run_dit(self, w, lane, run, payload, seq):
         rid = run.request_id
-        d = self.data[rid]
-        te = d["te"]
         start = run.initial_progress
-        extra = None
-        hdr = {"request_id": rid, "fields": te["header"]["fields"], "start_step": start}
-        if start:
-            resume = d.get("resume")
-            if resume is None or resume["header"]["step"] != start:
-                raise RuntimeError(f"request {rid}: no resume state for step {start}")
-            hdr["sched_scalars"] = resume["header"]["sched_scalars"]
-            extra = resume["frames"]
+        t_wait = time.time()
+        await self._ensure_inputs(rid, "DiT", w)
+        if start and self.req[rid].get("resume") is None:
+            raise RuntimeError(f"request {rid}: no resume state for step {start}")
+        if start and int(self.req[rid]["resume_hdr"]["step"]) != start:
+            raise RuntimeError(f"request {rid}: resume state is at step {self.req[rid]['resume_hdr']['step']}, engine says {start}")
         jid = f"{rid}.DiT.a{run.attempt_id}"
 
         def on_step(h):
             run.record(self.clock.now_tick(), int(h["step"]))
         self.counts["dit"] += 1
         t_send = time.time()
-        fut = self._start_job(w, "DiT", hdr, base=te["frames"], extra=extra, job_id=jid, on_step=on_step)
+        h = self._dit_header(rid, w, start, run.attempt_id)
+        if self.cfg.get("fake_speed"):
+            h["fake_step_s"] = self._fake(run.full_dit_ticks / 1e9 / 50)
+        fut = self._start_job(w, "DiT", h, job_id=jid, on_step=on_step)
         run.worker["job"] = jid
-        if run.worker.get("pause"):          # pause requested between dispatch and this send
-            self._send(w, [json.dumps({"op": "pause", "job": jid}).encode()])
+        if run.worker.get("pause"):          # pause requested before the job was sent
+            self._ctl_send(w, {"op": "pause", "job": jid})
         res = await fut
-        h = res["header"]
         run.worker["done"] = True
-        self._log(kind="job", stage="DiT", request=rid, attempt=run.attempt_id, worker=w.id, start_step=start, op=h["op"],
-                  step=h.get("step"), t_send=t_send, w_start=h.get("t_start"), w_end=h.get("t_end"), t_recv=res["t_recv"])
-        if h["op"] == "paused":
-            d["resume"] = res
-            run.record(self.clock.now_tick(), int(h["step"]))
-            self.engine.post(self.clock.now_tick(), "boundary", {**run.worker["pause_payload"], "progress": int(h["step"])},
+        self._note_dit(rid, w, res)
+        self._log(kind="job", stage="DiT", request=rid, attempt=run.attempt_id, worker=w.id, start_step=start, op=res["op"],
+                  step=res.get("step"), input_wait_s=t_send - t_wait, t_send=t_send, w_start=res.get("t_start"),
+                  w_end=res.get("t_end"), t_recv=res["t_recv"], noise_regenerated=res.get("noise_regenerated"))
+        if res["op"] == "paused":
+            run.record(self.clock.now_tick(), int(res["step"]))
+            self.engine.post(self.clock.now_tick(), "boundary", {**run.worker["pause_payload"], "progress": int(res["step"])},
                              run.worker["pause_seq"])
         else:
-            d["dit"] = res
-            d.pop("resume", None)
             self.engine.post(self.clock.now_tick(), "completion", {**payload, "progress": run.target_progress}, seq)
 
     async def _run_vae(self, w, lane, run, payload, seq):
         rid = run.request_id
-        d = self.data[rid]
-        dit = d["dit"]
+        t_wait = time.time()
+        await self._ensure_inputs(rid, "VAE", w)
+        r = self.req[rid]
         save = self.samples_left > 0
         self.samples_left -= int(save)
         self.counts["vae"] += 1
         t_send = time.time()
-        res = await self._job(w, "VAE", {"request_id": rid, "fields": dit["header"]["fields"], "save_sample": save,
-                                         "fps": self.video.get("fps", 16)}, base=dit["frames"])
-        h = res["header"]
-        self.hashes[rid] = h["sha256"]
-        self._log(kind="job", stage="VAE", request=rid, attempt=run.attempt_id, worker=w.id, sha256=h["sha256"],
-                  shape=h.get("shape"), sample=h.get("sample"), t_send=t_send, w_start=h.get("t_start"), w_end=h.get("t_end"),
-                  t_recv=res["t_recv"])
-        self.data.pop(rid, None)
+        h = {"request_id": rid, "fields": r["dit_fields"], "save_sample": save, "fps": self.video.get("fps", 16),
+             "inputs": [{"key": r["dit"], "manifest": self.loc[r["dit"]]["manifest"], "free": "always"}]}
+        if self.cfg.get("fake_speed"):
+            h["fake_s"] = self._fake(run.duration_s)
+        res = await self._job(w, "VAE", h)
+        self.loc.pop(r["dit"], None)
+        self._log(kind="job", stage="VAE", request=rid, attempt=run.attempt_id, worker=w.id, input_wait_s=t_send - t_wait,
+                  shape=res.get("shape"), t_send=t_send, w_start=res.get("t_start"), w_end=res.get("t_end"), t_recv=res["t_recv"])
+        self.req.pop(rid, None)
         run.worker["done"] = True
         self.engine.post(self.clock.now_tick(), "completion", {**payload, "progress": 1}, seq)
 
@@ -590,9 +795,9 @@ class RealBackend(Backend):
             task.cancel()
         for jid, job in list(self.jobs.items()):
             if job["lane"] == "DiT":
-                self._send(job["worker"], [json.dumps({"op": "pause", "job": jid}).encode()])
+                self._ctl_send(job["worker"], {"op": "pause", "job": jid})
         for w in set(self.by_physical.values()):
-            if w.kind == "pe":
+            if w.kind == "pe" and w.url:
                 try:
                     async with self.http.post(w.url + "/abort_request", json={"rid": "", "abort_all": True}) as r:
                         await r.read()
@@ -604,22 +809,24 @@ class RealBackend(Backend):
                 continue
             while time.time() < deadline:
                 fut = asyncio.get_running_loop().create_future()
-                RealBackend.shared.setdefault("pongs", {})[w.id] = fut
-                self._send(w, [json.dumps({"op": "ping"}).encode()])
+                RealBackend.shared["ctl"][f"pong:{w.id}"] = fut
+                self._ctl_send(w, {"op": "ping"})
                 try:
                     pong = await asyncio.wait_for(fut, 10)
                 except asyncio.TimeoutError:
                     break
                 if not pong.get("inflight"):
+                    self._log(kind="worker_stats", worker=w.id, stats=pong.get("stats"), data=pong.get("data_stats"))
                     break
                 await asyncio.sleep(0.5)
         await asyncio.sleep(2.0)            # aborted PE requests drain
-        for node in self.cfg["nodes"]:
-            try:
-                await self.agent(node).call("gpu_sampler_stop")
-            except Exception:
-                pass
-        self._log(kind="run_end", counts=self.counts)
+        if int(self.cfg.get("gpu_sample_ms", 0)) > 0:
+            for node in self.cfg["nodes"]:
+                try:
+                    await self.agent(node).call("gpu_sampler_stop")
+                except Exception:
+                    pass
+        self._log(kind="run_end", counts=self.counts, moves=self.move_stats)
         self.joblog.close()
         if self.http is not None:
             await self.http.close()
@@ -627,22 +834,19 @@ class RealBackend(Backend):
 
     @classmethod
     async def shutdown_all(cls):
-        sh = cls.shared
-        for node, ag in sh.get("agents", {}).items():
+        for node, ag in cls.shared.get("agents", {}).items():
             try:
                 st = await ag.call("status", timeout=30)
                 for wid, info in st["procs"].items():
                     if info["alive"]:
-                        await ag.call("kill", id=wid, timeout=60)
+                        await ag.call("kill", id=wid, timeout=10)
             except Exception as exc:
                 print(f"shutdown on {node} failed: {exc!r}", flush=True)
         cls.pool.clear()
 
     def manifest(self) -> dict:
         return {"backend": self.name, "counts": dict(self.counts), "video": self.video, "models": self.models,
-                "pe_model": self.P["pe_model"], "generator": self.P["generator"], "launches": self.launch_log,
-                "errors": self.errors, "hashes": len(self.hashes), "wall_t0": self.wall_t0,
-                "workers": {uid: w.id for uid, w in self.by_physical.items()}}
-
-
-_job_ids = itertools.count()
+                "model_paths": self.model_paths, "pe_model": self.P["pe_model"], "generator": self.P["generator"],
+                "regen_noise": self.regen_noise, "cache_const": self.cache_const, "moves": self.move_stats,
+                "launches": self.launch_log, "errors": self.errors, "videos_hashed": len(self.hashes),
+                "wall_t0": self.wall_t0, "workers": {uid: w.id for uid, w in self.by_physical.items()}}

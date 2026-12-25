@@ -136,7 +136,8 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
         eng = LiveEngine(settings, spec, case, req.plan, journal or NullJournal(), run_id=name, controller=pol.controller,
                          initial_instances=pol.initial_instances, ladder=ladder, weight_fn=pol.weight_fn,
                          max_events=50_000_000, backend=backend,
-                         scored_ids=scored if stop_rule else None, stop_tick=ticks(stop_s) if stop_rule else None)
+                         scored_ids=scored if stop_rule else None, stop_tick=ticks(stop_s) if stop_rule else None,
+                         slo_s=5.0 * slo["L0_s"] if stop_rule else None)
         holder.update(engine=eng, backend=backend, journal=journal)
         try:
             return await eng.run_async()
@@ -196,11 +197,58 @@ def read_plan(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
+PRIORITY = {"static_low": 0, "pave": 0, "helix": 0, "dynamollm": 1, "splitwise": 1, "cornserve": 2}
+REUSE_ORDER = {"static_low": 0, "pave": 1, "helix": 2, "dynamollm": 3, "splitwise": 4, "cornserve": 5}
+
+
+def order_runs(rows: list[dict], how: str) -> list[dict]:
+    """priority: per pipeline (plan order), the main-figure policies first (Static, PAVE, Helix-style), then
+    DynamoLLM-/Splitwise-style, Cornserve-style last; inside a group, policies with the same starting allocation run
+    back to back so the warm workers are reused (Helix-style starts from its own plan)."""
+    if how == "plan":
+        return rows
+    pipes = list(dict.fromkeys(r["pipeline"] for r in rows))
+    return sorted(rows, key=lambda r: (PRIORITY[r["policy"]], pipes.index(r["pipeline"]), REUSE_ORDER[r["policy"]],
+                                       float(r["rate_frac_C0"])))
+
+
+class StatusReporter:
+    """Writes progress.csv / status.json into a git checkout and pushes it (small files only), so progress can be
+    followed remotely. The checkout and its remote are prepared by the user; nothing else is committed."""
+
+    def __init__(self, repo: str | None, every_s: float = 600.0):
+        self.repo, self.every_s, self.last = (Path(repo) if repo else None), every_s, 0.0
+        self.rows: list[dict] = []
+
+    def update(self, row: dict | None = None, current: str | None = None, force: bool = False):
+        if row is not None:
+            self.rows.append(row)
+        if self.repo is None or (not force and time.time() - self.last < self.every_s):
+            return
+        self.last = time.time()
+        try:
+            (self.repo / "status.json").write_text(json.dumps({"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                               "host": socket.gethostname(), "current": current,
+                                                               "done": len(self.rows)}, indent=1))
+            if self.rows:
+                with open(self.repo / "progress.csv", "w", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(self.rows[0]))
+                    w.writeheader()
+                    w.writerows(self.rows)
+            subprocess.run(["git", "add", "status.json", "progress.csv"], cwd=self.repo, capture_output=True, timeout=60)
+            subprocess.run(["git", "commit", "-q", "-m", f"status {time.strftime('%m-%d %H:%M')}"], cwd=self.repo,
+                           capture_output=True, timeout=60)
+            subprocess.run(["git", "push", "-q"], cwd=self.repo, capture_output=True, timeout=120)
+        except Exception as exc:
+            print(f"status push failed: {exc!r}", flush=True)
+
+
 def cmd_matrix(a):
     rows = read_plan(Path(a.plan))
     cluster = json.loads(Path(a.cluster).read_text()) if a.cluster else None
     todo = [r for r in rows if (not a.pipelines or r["pipeline"] in a.pipelines) and (not a.policies or r["policy"] in a.policies)]
-    print(f"{len(todo)} runs", flush=True)
+    todo = order_runs(todo, a.order)
+    print(f"{len(todo)} runs, order={a.order}", flush=True)
     try:
         _matrix_loop(a, todo, cluster)
     finally:
@@ -209,17 +257,56 @@ def cmd_matrix(a):
 
 
 def _matrix_loop(a, todo, cluster):
+    status = StatusReporter(a.status_repo, a.status_every)
     for r in todo:
-        t0 = time.time()
-        try:
-            s = run_one(r["pipeline"], r["policy"], float(r["rate_frac_C0"]), int(r["seed"]), Path(a.out), a.backend, a.clock,
-                        cluster, a.force, events=not a.no_events)
-            print(f"{r['run_no']:>3} {r['pipeline']} {r['policy']:<10} {float(r['rate_frac_C0']):<5} attain@5x {s['attain_main']:.4f} "
-                  f"(sim {s['sim']['attain_main']:.4f}) flips {s['flips_total']} wall {time.time() - t0:.0f}s", flush=True)
-        except Exception as exc:
-            print(f"{r['run_no']:>3} {r['pipeline']} {r['policy']} {r['rate_frac_C0']} FAILED: {exc}", flush=True)
-            if a.stop_on_error:
-                raise
+        name = run_name(r["pipeline"], r["policy"], float(r["rate_frac_C0"]), int(r["seed"]))
+        status.update(current=name)
+        for attempt in range(a.retries + 1):
+            t0 = time.time()
+            try:
+                s = run_one(r["pipeline"], r["policy"], float(r["rate_frac_C0"]), int(r["seed"]), Path(a.out), a.backend,
+                            a.clock, cluster, a.force or attempt > 0, events=not a.no_events)
+                print(f"{r['run_no']:>3} {r['pipeline']} {r['policy']:<10} {float(r['rate_frac_C0']):<5} attain@5x {s['attain_main']:.4f} "
+                      f"(sim {s['sim']['attain_main']:.4f}) flips {s['flips']} stop {s['stop_reason']} wall {time.time() - t0:.0f}s", flush=True)
+                status.update({"run_no": r["run_no"], "run": name, "attain_m5": s["attain_main"], "sim_attain_m5": s["sim"]["attain_main"],
+                               "flips": s["flips"], "stop": s["stop_reason"], "wall_s": round(time.time() - t0),
+                               "finished": time.strftime("%m-%d %H:%M")}, force=True)
+                break
+            except Exception as exc:
+                print(f"{r['run_no']:>3} {name} attempt {attempt + 1} FAILED: {exc}", flush=True)
+                status.update({"run_no": r["run_no"], "run": name, "attain_m5": None, "sim_attain_m5": None, "flips": None,
+                               "stop": f"FAILED: {str(exc)[:200]}", "wall_s": round(time.time() - t0),
+                               "finished": time.strftime("%m-%d %H:%M")}, force=True)
+                if a.backend == "real":
+                    shutdown_workers()          # restart every worker before the retry
+                if attempt == a.retries and a.stop_on_error:
+                    raise
+
+
+def cmd_preflight(a):
+    """Check every node before experiments; also lists GPU processes that are not ours (a busy machine)."""
+    from .backends.real import RealBackend
+    cluster = json.loads(Path(a.cluster).read_text())
+
+    async def go():
+        from .clock import RealClock
+        be = RealBackend(RealClock(), cluster, Path("/tmp/pave_ae/preflight"), "HY_W21")
+        await be._infra()
+        out = {}
+        for node in cluster["nodes"]:
+            out[node] = await be.agent(node).call("preflight", timeout=900, python=cluster.get("python", "python3"),
+                                                  paths=a.paths)
+        await be.http.close()
+        return out
+    res = persistent_loop().run_until_complete(go())
+    for node, r in res.items():
+        print(f"===== {node}")
+        for k, v in r.items():
+            if k in ("ok", "msg_id", "t_recv", "t_reply"):
+                continue
+            print(f"--- {k}\n{v}")
+    Path("preflight.json").write_text(json.dumps(res, indent=1, default=str))
+    print("wrote preflight.json")
 
 
 def cmd_fill(a):
@@ -258,6 +345,13 @@ def main(argv=None):
         p.add_argument("--keep-workers", action="store_true", help="real backend: leave workers running at the end")
     mx = sub.choices["matrix"]
     mx.add_argument("--plan", required=True)
+    mx.add_argument("--order", default="priority", choices=("priority", "plan"))
+    mx.add_argument("--retries", type=int, default=1)
+    mx.add_argument("--status-repo", default=None, help="git checkout to push progress.csv/status.json to")
+    mx.add_argument("--status-every", type=float, default=600.0)
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--cluster", required=True)
+    pf.add_argument("--paths", nargs="*", default=[])
     mx.add_argument("--pipelines", nargs="*")
     mx.add_argument("--policies", nargs="*")
     mx.add_argument("--stop-on-error", action="store_true")
@@ -266,6 +360,14 @@ def main(argv=None):
     fl.add_argument("--runs", required=True)
     fl.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    cluster_file = getattr(a, "cluster", None)
+    if cluster_file:
+        cpus = json.loads(Path(cluster_file).read_text()).get("orchestrator_cpus")
+        if cpus:
+            from .agent import parse_cpulist
+            os.sched_setaffinity(0, parse_cpulist(cpus))
+    if a.cmd == "preflight":
+        return cmd_preflight(a)
     if a.cmd == "one":
         cluster = json.loads(Path(a.cluster).read_text()) if a.cluster else None
         try:
