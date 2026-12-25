@@ -1,0 +1,60 @@
+# PAVE_AE: the main end-to-end experiment on real GPUs
+
+Real-machine replay of the paper's main experiment (SLO attainment vs request rate, PAVE and the five baselines),
+built so that the only difference from the simulator is where time comes from.
+
+## How it is built
+
+- `engine.py` — `LiveEngine` subclasses the simulator's `OsdiSimulator`. Routing, the six controllers, source
+  selection, draining, migration bookkeeping, launch barriers and state checks are the simulator's code, unchanged.
+  The backend reports when a request finished, when a migrated request actually stopped at its token / step
+  boundary, and when a converted worker serves.
+- `backends/profile.py` — emulated workers that take exactly the profile time. On the virtual clock a run
+  reproduces the simulator request for request (`tests/test_parity.py`: 24/24 runs identical).
+- `backends/real.py` — GPU workers: SGLang PE servers (TP1/TP2, cuda graphs for batch size 1, one request at a
+  time, greedy, exact rewrite lengths), a CPU text-encoder worker and single-GPU DiT / DiT+VAE workers
+  (`workers/diffusion.py`, on the disaggregation roles). Tensors are relayed by the orchestrator as raw frames.
+- DiT migration: `multimodal_gen/.../stages/denoising.py` stops at a denoising-step boundary on request and
+  exports latents + the multistep (UniPC) solver state; the destination resumes at that step.
+- PE migration: the request is aborted and re-prefilled on the destination with its prompt + produced tokens.
+- `agent.py` — one per node: starts/stops workers on GPUs (a converted GPU's new worker starts after the old one
+  exited), samples `nvidia-smi`, keeps model files in host shared memory (`stage_weights`).
+
+## Experiment settings (same as the simulation)
+
+`assets/settings.json`: trace = 10 min warm-up (short phase) + 5 min short + 20 min long; rewrite lengths HY 512 /
+1840, QW 128 / 870 tokens; input 128 (HY) / 16 (QW) random token ids; SLO = 5x idle latency; stop at
+min(all scored requests finished, last scored arrival + SLO). Request lists: `assets/requests/seed{8,3,0}`
+(seed 8 default = best of 20 seeds for HY-W21 + QW-W22, disclosed; seed 3 = best for all four pipelines).
+Run order: `assets/plans/seed8_HY_W21_QW_W22.csv` (72 runs) and `seed3_all4.csv`.
+Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file `video`).
+
+## Bring-up on a new cluster
+
+1. Environment on every node: the official SGLang image for the base commit (or the same pip env), then
+   `pip install -e python --no-deps` from branch `PAVE_AE`. Check: `python -c "import sglang.pave_ae, torch;
+   print(torch.cuda.get_arch_list())"`.
+2. Cluster file: copy `assets/clusters/rtx5090_2x8.example.json`, fill hosts and model paths.
+3. Agents: on every node `python -m sglang.pave_ae.agent --port 7100 --log-dir /tmp/pave_ae/agent`.
+4. Smoke test (orchestrator node): `python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21`.
+   Expect `same_video_as_uninterrupted: true` for the DiT migration and `ok: true` for the PE re-prefill.
+5. Profile this cluster (keeps allocations, replaces timings):
+   `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
+   --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`
+   then `PAVE_AE_INPUTS=inputs_here python -m sglang.pave_ae.requests_gen --c0-from-profiles --out requests_here`.
+6. Simulator prediction for this cluster: `PAVE_AE_INPUTS=inputs_here PAVE_AE_REQUESTS=requests_here
+   python -m sglang.pave_ae.runner matrix --backend profile --plan assets/plans/seed8_HY_W21_QW_W22.csv --out sim_here`.
+7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here`. Re-running skips finished
+   runs. `runner fill` writes the real columns of the compare template.
+
+## What a run leaves (runs/<pipeline>-<policy>-r<rate>-s<seed>/)
+
+`run.json` (config, commit, host, input checksums, worker launches with startup times, control-loop CPU time and
+journal cost), `summary.json` (attainment at 5x, latency percentiles, flips, the simulator's prediction for the same
+request file), `requests.csv`, `attempts.jsonl.gz`, `flips.json`, `events.jsonl.gz` (simulator schema),
+`backend/jobs.jsonl` (every PE/TE/DiT/VAE job with orchestrator and worker wall times, video SHA-256 per request).
+Each node keeps worker logs and the GPU samples under the agent log dir, and the first decoded videos as mp4.
+
+## Not done yet
+
+Multi-GPU DiT workers (SP2/SP4) are used only by Cornserve-style on HY-W21; the real backend refuses them for now.

@@ -1,0 +1,31 @@
+{
+ "name": "rtx5090_2x8",
+ "comment": "Machine A plays the A100 node, machine B the H100 node (both nodes have the same GPUs here, so the run checks function and sim-vs-real agreement, not heterogeneity). Fill in hosts and model paths.",
+ "orchestrator_host": "MACHINE_A_IP",
+ "orchestrator_port": 7200,
+ "nodes": {
+  "a100_80g-01": {"host": "MACHINE_A_IP", "agent_port": 7100},
+  "h100-01": {"host": "MACHINE_B_IP", "agent_port": 7100}
+ },
+ "node_alias": {"a100_40g-01": "a100_80g-01"},
+ "cpu_te_node": "h100-01",
+ "python": "python3",
+ "env": {"HF_HUB_OFFLINE": "1"},
+ "models": {
+  "pe7b": {"path": "/PATH/TO/HUNYUAN_PE_7B", "mem_fraction_static": 0.80, "context_length": 4096},
+  "qwen2.5-14b": {"path": "/PATH/TO/Qwen2.5-7B-Instruct", "comment": "14B does not fit one 32 GB GPU; the 5090 check uses 7B", "mem_fraction_static": 0.80, "context_length": 4096},
+  "wan2.1-t2v-1.3b": {"path": "/PATH/TO/Wan2.1-T2V-1.3B-Diffusers"},
+  "wan2.2-ti2v-5b": {"path": "/PATH/TO/Wan2.2-TI2V-5B-Diffusers"}
+ },
+ "video": {
+  "W21": {"height": 480, "width": 832, "num_frames": 81, "num_inference_steps": 50, "fps": 16},
+  "W22": {"height": 704, "width": 1280, "num_frames": 121, "num_inference_steps": 50, "fps": 24}
+ },
+ "te_cpu_threads": 32,
+ "save_samples": 3,
+ "sample_dir": "/tmp/pave_ae/samples",
+ "agent_log_dir": "/tmp/pave_ae/agent",
+ "gpu_sample_ms": 1000,
+ "ready_timeout_s": 1800,
+ "prompt_seed": 0
+}
