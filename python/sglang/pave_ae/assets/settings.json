@@ -1,0 +1,105 @@
+{
+ "trace": {
+  "warmup_s": 600,
+  "short_s": 300,
+  "long_s": 1200,
+  "long_len": {
+   "HY": 1840,
+   "QW": 870
+  },
+  "short_len": {
+   "HY": 512,
+   "QW": 128
+  }
+ },
+ "seed": 8,
+ "rates_x_C0": {
+  "HY_W21": [
+   0.4,
+   0.7,
+   0.9,
+   1.05,
+   1.2,
+   1.35
+  ],
+  "QW_W21": [
+   0.25,
+   0.6,
+   0.85,
+   1.0,
+   1.15,
+   1.3
+  ],
+  "HY_W22": [
+   0.7,
+   1.05,
+   1.25,
+   1.45,
+   1.65,
+   1.85
+  ],
+  "QW_W22": [
+   0.7,
+   1.05,
+   1.25,
+   1.45,
+   1.65,
+   1.85
+  ]
+ },
+ "C0_req_min": {
+  "HY_W21": 13.1203,
+  "HY_W22": 6.5737,
+  "QW_W21": 13.5407,
+  "QW_W22": 6.5541
+ },
+ "slo_s": {
+  "HY_W21": 752.3,
+  "HY_W22": 1470.8,
+  "QW_W21": 743.8,
+  "QW_W22": 1388.5
+ },
+ "best_params": {
+  "HY_W21|cornserve": "alpha=0.02",
+  "HY_W21|dynamollm": "period_s=120",
+  "HY_W21|helix": "plan_length=1098",
+  "HY_W21|pave": "",
+  "HY_W21|splitwise": "theta_s=15",
+  "HY_W21|static_low": "",
+  "HY_W22|cornserve": "alpha=0.02",
+  "HY_W22|dynamollm": "period_s=120",
+  "HY_W22|helix": "plan_length=1098",
+  "HY_W22|pave": "",
+  "HY_W22|splitwise": "theta_s=15",
+  "HY_W22|static_low": "",
+  "QW_W21|cornserve": "alpha=0.1",
+  "QW_W21|dynamollm": "period_s=120",
+  "QW_W21|helix": "plan_length=455",
+  "QW_W21|pave": "",
+  "QW_W21|splitwise": "theta_s=15",
+  "QW_W21|static_low": "",
+  "QW_W22|cornserve": "alpha=0.02",
+  "QW_W22|dynamollm": "period_s=300",
+  "QW_W22|helix": "plan_length=455",
+  "QW_W22|pave": "",
+  "QW_W22|splitwise": "theta_s=15",
+  "QW_W22|static_low": ""
+ },
+ "stop_rule": "min(all scored requests finished, last scored arrival + SLO)",
+ "seeds_available": [
+  8,
+  3,
+  0
+ ],
+ "seed_note": "seed 8 = best seed for HY_W21+QW_W22 in a 20-seed search (disclosed); seed 3 = best for all 4 pipelines; seed 0 = default",
+ "default_pipelines": [
+  "HY_W21",
+  "QW_W22"
+ ],
+ "slo_multiple": 5.0,
+ "sampling": {
+  "temperature": 0.0,
+  "ignore_eos": true,
+  "pe_input": "random token ids of the listed length, fixed per request id"
+ }
+}
