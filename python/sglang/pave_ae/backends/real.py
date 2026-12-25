@@ -263,7 +263,12 @@ class RealBackend(Backend):
         w.port = port
         argv = self._command(w, port)
         cpus = self.cfg.get("te_cpus") if w.kind == "encoder" else None
-        exclude = self.cfg.get("te_cpus") if (w.kind != "encoder" and w.node == self.cfg.get("cpu_te_node")) else None
+        excl = []
+        if w.kind != "encoder" and w.node == self.cfg.get("cpu_te_node") and self.cfg.get("te_cpus"):
+            excl.append(self.cfg["te_cpus"])                 # TE cores are its own
+        if w.node == self.cfg.get("orchestrator_node") and self.cfg.get("orchestrator_cpus"):
+            excl.append(self.cfg["orchestrator_cpus"])       # so are the orchestrator's
+        exclude = ",".join(excl) or None
         t_req = time.time()
         rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=dict(self.cfg.get("env", {})),
                             log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)

@@ -17,8 +17,16 @@ built so that the only difference from the simulator is where time comes from.
 - DiT migration: `multimodal_gen/.../stages/denoising.py` stops at a denoising-step boundary on request and
   exports latents + the multistep (UniPC) solver state; the destination resumes at that step.
 - PE migration: the request is aborted and re-prefilled on the destination with its prompt + produced tokens.
-- `agent.py` — one per node: starts/stops workers on GPUs (a converted GPU's new worker starts after the old one
-  exited), samples `nvidia-smi`, keeps model files in host shared memory (`stage_weights`).
+- Data plane (`workers/dataplane.py`): request tensors go worker -> worker, never through the orchestrator. Each
+  worker has a pinned shared-memory pool; same machine = memcpy between pools, other machine = Mooncake RDMA (TCP
+  into the pinned pool if Mooncake is missing). Moves start when a request enters a queue (prefetch); a lane is
+  free when its compute ends; data on a worker about to be converted is moved off first. Negative-prompt embeddings
+  are cached per DiT worker and the initial noise is regenerated from the seed, so TE sends only the prompt
+  embeddings; DiT -> VAE on one GPU stays on the GPU.
+- `agent.py` — one per node: starts/stops workers (a converted GPU's new worker starts after the old one exited,
+  2 s grace then SIGKILL, leftover shared memory removed), binds each worker to its GPU's NUMA node (the CPU TE and
+  the orchestrator get dedicated cores), keeps model files in `/dev/shm`, `preflight` checks (including other users'
+  GPU processes). GPU sampling is off in timed runs (`gpu_sample_ms` > 0 for a functional demo only).
 
 ## Experiment settings (same as the simulation)
 
@@ -29,23 +37,33 @@ min(all scored requests finished, last scored arrival + SLO). Request lists: `as
 Run order: `assets/plans/seed8_HY_W21_QW_W22.csv` (72 runs) and `seed3_all4.csv`.
 Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file `video`).
 
+## Tests without GPUs
+
+- `tests/test_parity.py`: LiveEngine + emulated workers on the virtual clock = the simulator, request for request.
+- `tests/fake_e2e.py`: the real backend end to end with fake workers (two local agents as two nodes, scaled clock):
+  every video hash must equal an uninterrupted request's and every PE token stream must equal greedy generation
+  without interruption (checks DiT state transfer and PE abort + re-prefill), plus no worker errors.
+
 ## Bring-up on a new cluster
 
 1. Environment on every node: the official SGLang image for the base commit (or the same pip env), then
    `pip install -e python --no-deps` from branch `PAVE_AE`. Check: `python -c "import sglang.pave_ae, torch;
    print(torch.cuda.get_arch_list())"`.
 2. Cluster file: copy `assets/clusters/rtx5090_2x8.example.json`, fill hosts and model paths.
-3. Agents: on every node `python -m sglang.pave_ae.agent --port 7100 --log-dir /tmp/pave_ae/agent`.
-4. Smoke test (orchestrator node): `python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21`.
-   Expect `same_video_as_uninterrupted: true` for the DiT migration and `ok: true` for the PE re-prefill.
+3. Agents: on every node `python -m sglang.pave_ae.agent --port 7100 --log-dir <big disk>/pave_ae/agent`.
+   Then `python -m sglang.pave_ae.runner preflight --cluster cluster.json` (GPUs free? RDMA up? env OK?).
+4. Smoke test (orchestrator node): `python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21
+   --node0 <A> --node1 <B>`. Expect `noise.identical`, `migrate.same_video_as_uninterrupted` and
+   `pe_migrate.ok` all true.
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`
    then `PAVE_AE_INPUTS=inputs_here python -m sglang.pave_ae.requests_gen --c0-from-profiles --out requests_here`.
 6. Simulator prediction for this cluster: `PAVE_AE_INPUTS=inputs_here PAVE_AE_REQUESTS=requests_here
    python -m sglang.pave_ae.runner matrix --backend profile --plan assets/plans/seed8_HY_W21_QW_W22.csv --out sim_here`.
-7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here`. Re-running skips finished
-   runs. `runner fill` writes the real columns of the compare template.
+7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here [--status-repo <git dir>]`.
+   Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
+   A failed run is retried once; re-running skips finished runs. `runner fill` writes the real columns.
 
 ## What a run leaves (runs/<pipeline>-<policy>-r<rate>-s<seed>/)
 
