@@ -144,6 +144,9 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
             return await eng.run_async()
         finally:
             holder["journal_stats"] = journal.close() if journal else {}
+            http = getattr(backend, "http", None)        # a failed run skips the backend's stop_all
+            if http is not None and not http.closed:
+                await http.close()
 
     error = None
     try:
@@ -190,6 +193,8 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
         write_json(run_dir / "summary.json", summary)
     else:
         write_json(run_dir / "summary_failed.json", summary)
+        tail = "\n".join(error.strip().splitlines()[-8:])
+        raise RuntimeError(f"{name} stopped with an error after {wall1 - wall0:.0f}s (partial results in {run_dir}):\n{tail}")
     return summary
 
 
