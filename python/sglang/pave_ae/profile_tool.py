@@ -70,16 +70,17 @@ async def profile_pe(be, node, gpus, width, points, reps, hw):
     return rec["startup_s"] * 1000, res
 
 
-async def profile_generator(be, te, node, gpu, reps, hw):
+async def profile_generator(be, te, node, gpu, reps, hw, te_lock):
     dit = be._new_handle(raw_of(node, [gpu], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
     rec = await be._launch(dit)
     te_t, dit_t, vae_t = [], [], []
     for k in range(reps + 1):                      # round 0 is a warm-up, not recorded
         rid = f"prof-{hw}-{k}"
-        t0 = time.perf_counter()
-        res = await be._job(te, "TE", be._te_header(rid, "a red fox runs through fresh snow at dawn", k))
+        async with te_lock:                        # one TE serves all nodes: time the encode, not the queue
+            t0 = time.perf_counter()
+            res = await be._job(te, "TE", be._te_header(rid, "a red fox runs through fresh snow at dawn", k))
+            t1 = time.perf_counter()
         be._note_te(rid, te, res)
-        t1 = time.perf_counter()
         await be._ensure_inputs(rid, "DiT", dit)
         t2 = time.perf_counter()
         out = await be._job(dit, "DiT", be._dit_header(rid, dit, 0, "p"))
@@ -100,7 +101,8 @@ async def profile_generator(be, te, node, gpu, reps, hw):
     r = be.req[f"prof-{hw}-{reps}"]
     vkey, vman, vfields = r["dit"], be.loc[r["dit"]]["manifest"], r["dit_fields"]
     rid2 = f"prof-{hw}-intf"
-    res = await be._job(te, "TE", be._te_header(rid2, "a red fox runs through fresh snow at dawn", 99))
+    async with te_lock:
+        res = await be._job(te, "TE", be._te_header(rid2, "a red fox runs through fresh snow at dawn", 99))
     be._note_te(rid2, te, res)
     await be._ensure_inputs(rid2, "DiT", dit)
     stop = asyncio.Event()
@@ -142,12 +144,13 @@ async def profile(a, cluster):
         points = [p for p in points if p[0] <= 512]
     te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
     await be._launch(te)
+    te_lock = asyncio.Lock()
 
     async def per_node(hw, node):
         g = a.gpus
         pe1, pe2 = await asyncio.gather(profile_pe(be, node, [g[0]], 1, points, a.reps, hw),
                                         profile_pe(be, node, [g[1], g[2]], 2, points, a.reps, hw))
-        gen = await profile_generator(be, te, node, g[3], a.reps, hw)
+        gen = await profile_generator(be, te, node, g[3], a.reps, hw, te_lock)
         return hw, {"node": node, "pe": {**pe1[1], **pe2[1]}, "pe_startup_ms": {1: pe1[0], 2: pe2[0]}, **gen}
     t0 = time.time()
     results = await asyncio.gather(*(per_node(hw, node) for hw, node in a.hardware))

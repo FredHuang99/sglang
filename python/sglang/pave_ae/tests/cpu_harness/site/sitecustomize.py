@@ -22,8 +22,13 @@ def _patch_custom_op(module):
 def _patch_wan_dit(module):
     import torch
 
+    import os, time
+    sleep_s = float(os.environ.get("HARNESS_DIT_SLEEP_S", "0"))   # stand-in for a GPU step's duration (pause tests)
+
     def fake_forward(self, hidden_states, encoder_hidden_states, timestep, encoder_hidden_states_image=None,
                      guidance=None, **kwargs):
+        if sleep_s:
+            time.sleep(sleep_s)
         e = encoder_hidden_states if torch.is_tensor(encoder_hidden_states) else encoder_hidden_states[0]
         t = timestep.float().reshape(-1)[0] / 1000.0
         return (0.5 * hidden_states.float() + 0.01 * e.float().mean() + 0.1 * t).to(hidden_states.dtype)

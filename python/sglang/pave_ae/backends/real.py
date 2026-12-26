@@ -258,7 +258,7 @@ class RealBackend(Backend):
             argv += ["--cpu-threads", str(self.cfg["te_cpu_threads"])]
         if m.get("server_args"):
             argv += ["--server-args-json", json.dumps(m["server_args"])]
-        if self.cfg.get("fake_speed"):
+        if self.cfg.get("fake_speed") and not self.cfg.get("real_diffusion"):   # real_diffusion: fake PE only (CPU tests)
             argv += ["--fake"]
         return argv + [str(x) for x in m.get("extra_args", [])]
 

@@ -171,9 +171,14 @@ async def run(a, cluster):
         g, toks, ttft, dur = await stream(w1, ids, 64, "smoke-pe-1")
         out["pe"] = {"tokens": g, "ttft_s": ttft, "total_s": dur, "tpot_s": (dur - ttft) / max(1, g - 1)}
         g2, toks2, _, _ = await stream(w1, ids, 64, "smoke-pe-2", abort_after=16)
-        g3, _, ttft3, _ = await stream(w2, ids + toks2, 64 - g2, "smoke-pe-3")
+        g3, toks3, ttft3, _ = await stream(w2, ids + toks2, 64 - g2, "smoke-pe-3")
+        merged = toks2 + toks3
+        same = next((i for i, (x, y) in enumerate(zip(merged, toks)) if x != y), min(len(merged), len(toks)))
+        # ok = the new worker produced exactly the remaining tokens. Token identity with the uninterrupted run is
+        # reported, not required: TP1 and TP2 reduce in a different order, so greedy decoding may diverge later.
         out["pe_migrate"] = {"before_abort": g2, "after_reprefill": g3, "total": g2 + g3, "reprefill_ttft_s": ttft3,
-                             "ok": g2 + g3 == 64 and 0 < g2 < 64}
+                             "ok": g2 + g3 == 64 and 0 < g2 < 64,
+                             "same_tokens_as_uninterrupted": merged == toks, "identical_prefix_tokens": same}
         print("pe", json.dumps(out["pe"]), "pe_migrate", json.dumps(out["pe_migrate"]), flush=True)
         await asyncio.gather(be._retire_worker(w1, evacuate=False), be._retire_worker(w2, evacuate=False))
     await be.stop_all()
