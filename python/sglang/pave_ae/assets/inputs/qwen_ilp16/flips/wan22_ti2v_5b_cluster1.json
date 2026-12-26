@@ -1,0 +1,1041 @@
+{
+  "schema_version": 1,
+  "kind": "flip",
+  "generator": "wan2.2-ti2v-5b",
+  "scenario": "cluster1",
+  "source_output_tokens": 128,
+  "target_output_tokens": 768,
+  "source_layout_sha256": "44b82119f61768094c7976662e7c15d962c1acc40f2aa8b27b8e98301e8147ea",
+  "target_layout_sha256": "5f019346ff7b50ccb683c074f54c302e2862a773f54d715ccc13ac06c22a9355",
+  "profile_values_sha256": "aeade50f82c96fc295454d3aac3742385b08151eedec7dabf23e64fae9219e04",
+  "no_flip": {
+    "throughput_req_s": 0.05623046167177098,
+    "stage_capacities_req_s": {
+      "PE": 0.05623046167177098,
+      "DiT": 0.1092357245778875,
+      "VAE": 0.8092756750041956,
+      "TE": 0.3196532401650689
+    },
+    "cpu_instances": 1
+  },
+  "full": {
+    "actions": [
+      {
+        "node": "a100_40g-01",
+        "gpu_ids": [
+          7
+        ],
+        "remove_instance_ids": [
+          "a100_40g-01:gpu-7:DiT_SP1_Only"
+        ],
+        "add_instances": [
+          {
+            "id": "a100_40g-01:gpu-7:PE_TP1_Only",
+            "node": "a100_40g-01",
+            "gpu_ids": [
+              7
+            ],
+            "hardware": "a100_40g",
+            "template": "PE_TP1_Only",
+            "bundle_size": 1,
+            "memory_per_gpu_gb": null,
+            "stages": {
+              "PE": {
+                "latency_s": 17.783955000000002,
+                "capacity_req_s": 0.05623046167177098,
+                "ttft_ms": 55.517,
+                "tpot_ms": 23.114,
+                "memory_per_gpu_gb": null,
+                "memory_unit": "GiB",
+                "memory_components_per_gpu_gb": {
+                  "weights": null,
+                  "cudagraph": null,
+                  "others": null,
+                  "kv_cache": 0.1875
+                },
+                "kv_cache_gib_per_token_per_gpu": 0.00018310546875,
+                "memory_feasibility": "assumed",
+                "memory_assumption": "User assumes standalone Qwen14B PE fits on each GPU; non-KV memory is unknown.",
+                "profile_fields": [
+                  "qwen25_14b_a100_40g_nvlink_ttft_ms",
+                  "qwen25_14b_a100_40g_nvlink_tpot_ms"
+                ]
+              }
+            },
+            "startup": {
+              "optimized_s": 58.498805999999995,
+              "non_optimized_s": 59.169105,
+              "profile_fields": {
+                "optimized": "qwen25_14b_a100_40g_nvlink_init_time_optimized_ms",
+                "non_optimized": "qwen25_14b_a100_40g_nvlink_init_time_non_optimized_ms"
+              },
+              "measurement_scope": "PE",
+              "used_in_steady_state_objective": false
+            },
+            "origin": "ilp"
+          }
+        ]
+      }
+    ],
+    "cpu_instances_before": 1,
+    "cpu_instances_after": 1,
+    "benefit": {
+      "no_flip_req_s": 0.05623046167177098,
+      "with_flip_req_s": 0.10542412246508595,
+      "delta_req_s": 0.04919366079331497,
+      "improvement_percent": 87.48578498335779,
+      "extra_requests_per_minute": 2.951619647598898,
+      "ideal_extra_requests_formula": "delta_req_s * long_phase_duration_s",
+      "assumption": "Sufficient queued demand and zero transition cost; not a simulation result."
+    }
+  },
+  "restricted": {
+    "actions": [
+      {
+        "node": "a100_40g-01",
+        "gpu_ids": [
+          1
+        ],
+        "remove_instance_ids": [
+          "a100_40g-01:gpu-1:DiT_SP1_Only"
+        ],
+        "add_instances": [
+          {
+            "id": "a100_40g-01:gpu-1:PE_TP1_Only",
+            "node": "a100_40g-01",
+            "gpu_ids": [
+              1
+            ],
+            "hardware": "a100_40g",
+            "template": "PE_TP1_Only",
+            "bundle_size": 1,
+            "memory_per_gpu_gb": null,
+            "stages": {
+              "PE": {
+                "latency_s": 17.783955000000002,
+                "capacity_req_s": 0.05623046167177098,
+                "ttft_ms": 55.517,
+                "tpot_ms": 23.114,
+                "memory_per_gpu_gb": null,
+                "memory_unit": "GiB",
+                "memory_components_per_gpu_gb": {
+                  "weights": null,
+                  "cudagraph": null,
+                  "others": null,
+                  "kv_cache": 0.1875
+                },
+                "kv_cache_gib_per_token_per_gpu": 0.00018310546875,
+                "memory_feasibility": "assumed",
+                "memory_assumption": "User assumes standalone Qwen14B PE fits on each GPU; non-KV memory is unknown.",
+                "profile_fields": [
+                  "qwen25_14b_a100_40g_nvlink_ttft_ms",
+                  "qwen25_14b_a100_40g_nvlink_tpot_ms"
+                ]
+              }
+            },
+            "startup": {
+              "optimized_s": 58.498805999999995,
+              "non_optimized_s": 59.169105,
+              "profile_fields": {
+                "optimized": "qwen25_14b_a100_40g_nvlink_init_time_optimized_ms",
+                "non_optimized": "qwen25_14b_a100_40g_nvlink_init_time_non_optimized_ms"
+              },
+              "measurement_scope": "PE",
+              "used_in_steady_state_objective": false
+            },
+            "origin": "restricted_flip"
+          }
+        ]
+      }
+    ],
+    "deployment": {
+      "schema_version": 1,
+      "kind": "deployment",
+      "generator": "wan2.2-ti2v-5b",
+      "pe_model": "qwen2.5-14b",
+      "scenario": "cluster1",
+      "input_tokens": 16,
+      "output_tokens": 768,
+      "kv_cache_tokens": 1024,
+      "denoising_steps_profiled": 50,
+      "capacity_model": "independent_stage_capacity_no_colocation_interference",
+      "network_assumption": "NVLink bundles within a node; inter-node transfer is not a bottleneck",
+      "profile_values_sha256": "aeade50f82c96fc295454d3aac3742385b08151eedec7dabf23e64fae9219e04",
+      "nodes": [
+        {
+          "name": "a100_40g-01",
+          "hardware": "a100_40g",
+          "gpu_count": 8,
+          "hbm_per_gpu_gb": 40
+        },
+        {
+          "name": "h100-01",
+          "hardware": "h100",
+          "gpu_count": 8,
+          "hbm_per_gpu_gb": 80
+        }
+      ],
+      "instances": [
+        {
+          "id": "a100_40g-01:gpu-0:PE_TP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            0
+          ],
+          "hardware": "a100_40g",
+          "template": "PE_TP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": null,
+          "stages": {
+            "PE": {
+              "latency_s": 17.783955000000002,
+              "capacity_req_s": 0.05623046167177098,
+              "ttft_ms": 55.517,
+              "tpot_ms": 23.114,
+              "memory_per_gpu_gb": null,
+              "memory_unit": "GiB",
+              "memory_components_per_gpu_gb": {
+                "weights": null,
+                "cudagraph": null,
+                "others": null,
+                "kv_cache": 0.1875
+              },
+              "kv_cache_gib_per_token_per_gpu": 0.00018310546875,
+              "memory_feasibility": "assumed",
+              "memory_assumption": "User assumes standalone Qwen14B PE fits on each GPU; non-KV memory is unknown.",
+              "profile_fields": [
+                "qwen25_14b_a100_40g_nvlink_ttft_ms",
+                "qwen25_14b_a100_40g_nvlink_tpot_ms"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 58.498805999999995,
+            "non_optimized_s": 59.169105,
+            "profile_fields": {
+              "optimized": "qwen25_14b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "qwen25_14b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "PE",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-1:PE_TP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            1
+          ],
+          "hardware": "a100_40g",
+          "template": "PE_TP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": null,
+          "stages": {
+            "PE": {
+              "latency_s": 17.783955000000002,
+              "capacity_req_s": 0.05623046167177098,
+              "ttft_ms": 55.517,
+              "tpot_ms": 23.114,
+              "memory_per_gpu_gb": null,
+              "memory_unit": "GiB",
+              "memory_components_per_gpu_gb": {
+                "weights": null,
+                "cudagraph": null,
+                "others": null,
+                "kv_cache": 0.1875
+              },
+              "kv_cache_gib_per_token_per_gpu": 0.00018310546875,
+              "memory_feasibility": "assumed",
+              "memory_assumption": "User assumes standalone Qwen14B PE fits on each GPU; non-KV memory is unknown.",
+              "profile_fields": [
+                "qwen25_14b_a100_40g_nvlink_ttft_ms",
+                "qwen25_14b_a100_40g_nvlink_tpot_ms"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 58.498805999999995,
+            "non_optimized_s": 59.169105,
+            "profile_fields": {
+              "optimized": "qwen25_14b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "qwen25_14b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "PE",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "restricted_flip"
+        },
+        {
+          "id": "a100_40g-01:gpu-2:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            2
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-3:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            3
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-4:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            4
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-5:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            5
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-6:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            6
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "a100_40g-01:gpu-7:DiT_SP1_Only",
+          "node": "a100_40g-01",
+          "gpu_ids": [
+            7
+          ],
+          "hardware": "a100_40g",
+          "template": "DiT_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 16.7705,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-0:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            0
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-1:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            1
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-2:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            2
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-3:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            3
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-4:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            4
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-5:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            5
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-6:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            6
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        },
+        {
+          "id": "h100-01:gpu-7:DiT_VAE_Comb_SP1_Only",
+          "node": "h100-01",
+          "gpu_ids": [
+            7
+          ],
+          "hardware": "h100",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "bundle_size": 1,
+          "memory_per_gpu_gb": 46.3005,
+          "stages": {
+            "DiT": {
+              "latency_s": 96.90566899999999,
+              "capacity_req_s": 0.010319313723534587,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 9.885383,
+              "capacity_req_s": 0.10115945937552445,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_h100_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 32.230513,
+            "non_optimized_s": 32.314075,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_h100_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_h100_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          },
+          "origin": "ilp"
+        }
+      ],
+      "solver": {
+        "backend": "scipy.optimize.milp/HiGHS",
+        "optimal_throughput_req_s": 0.10542412246508596,
+        "capacity_tolerance_req_s": 1e-08,
+        "phases": [
+          {
+            "phase": "restricted_max_throughput",
+            "status": "optimal",
+            "status_code": 0,
+            "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+            "elapsed_s": 0.023177100010798313,
+            "objective": -6.325447347905158,
+            "mip_dual_bound": -6.325447347905158,
+            "mip_gap": 0.0,
+            "time_limit_s": 120.0,
+            "variables": 3,
+            "integer_variables": 2,
+            "constraints": 5,
+            "has_incumbent": true
+          },
+          {
+            "phase": "restricted_min_changed_gpus",
+            "status": "optimal",
+            "status_code": 0,
+            "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+            "elapsed_s": 0.0018048999918391928,
+            "objective": 1.0,
+            "mip_dual_bound": 1.0,
+            "mip_gap": 0.0,
+            "time_limit_s": 120.0,
+            "variables": 3,
+            "integer_variables": 2,
+            "constraints": 6,
+            "has_incumbent": true
+          },
+          {
+            "phase": "restricted_min_source_bundles",
+            "status": "optimal",
+            "status_code": 0,
+            "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+            "elapsed_s": 0.0019099000055575743,
+            "objective": 1.0,
+            "mip_dual_bound": 1.0,
+            "mip_gap": 0.0,
+            "time_limit_s": 120.0,
+            "variables": 3,
+            "integer_variables": 2,
+            "constraints": 7,
+            "has_incumbent": true
+          }
+        ]
+      },
+      "rejected_templates": [
+        {
+          "hardware": "a100_40g",
+          "template": "DiT_VAE_Comb_SP1_Only",
+          "memory_per_gpu_gb": 46.3005,
+          "hbm_per_gpu_gb": 40,
+          "reason": "per_gpu_hbm_exceeded",
+          "width": 1,
+          "stages": {
+            "DiT": {
+              "latency_s": 262.35687,
+              "capacity_req_s": 0.0038116021128015436,
+              "memory_per_gpu_gb": 16.7705,
+              "memory_components_per_gpu_gb": {
+                "weights": 9.31,
+                "runtime": 7.4605
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_denoiser_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_denoiser_memory_overhead_gb"
+              ]
+            },
+            "VAE": {
+              "latency_s": 59.250497,
+              "capacity_req_s": 0.01687749555923556,
+              "memory_per_gpu_gb": 29.529999999999998,
+              "memory_components_per_gpu_gb": {
+                "weights": 2.63,
+                "runtime": 26.9
+              },
+              "profile_fields": [
+                "wan22_ti2v_5b_a100_40g_nvlink_decoder_duration_ms",
+                "wan22_ti2v_5b_a800_nvlink_decoder_memory_overhead_gb"
+              ]
+            }
+          },
+          "startup": {
+            "optimized_s": 33.646498,
+            "non_optimized_s": 33.646498,
+            "profile_fields": {
+              "optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_optimized_ms",
+              "non_optimized": "wan22_ti2v_5b_a100_40g_nvlink_init_time_non_optimized_ms"
+            },
+            "measurement_scope": "generator_pipeline",
+            "used_in_steady_state_objective": false
+          }
+        }
+      ],
+      "fragment_policy": "same_template_first",
+      "fragment_actions": [],
+      "pe_memory_policy": "assume-feasible",
+      "memory_unit": "GiB",
+      "cpu_te": {
+        "template": "TE_CPU",
+        "latency_s": 3.12839,
+        "capacity_per_instance_req_s": 0.3196532401650689,
+        "profile_field": "wan22_ti2v_5b_aws_h100_cpu_encoder_duration_ms",
+        "canonical_field": "wan22_ti2v_5b_aws_h100_cpu_encoder_duration_ms",
+        "hardware_reuse": [
+          "a100_40g",
+          "a100_80g",
+          "a800",
+          "h100"
+        ],
+        "memory_per_instance_gb": null,
+        "provisioning_assumption": "Sufficient CPU replicas are available; CPU memory is not profiled.",
+        "instances": 1,
+        "aggregate_capacity_req_s": 0.3196532401650689
+      },
+      "stage_capacities_req_s": {
+        "PE": 0.11246092334354196,
+        "DiT": 0.10542412246508595,
+        "VAE": 0.8092756750041956,
+        "TE": 0.3196532401650689
+      },
+      "throughput_req_s": 0.10542412246508595,
+      "bottlenecks": [
+        "DiT"
+      ],
+      "layout_sha256": "472a39d67612546cbfa9d7c58552b24dacfb13157605f16732e7e8b210ee4a8d",
+      "transition_kind": "restricted_generator_to_pe"
+    },
+    "cpu_instances_before": 1,
+    "cpu_instances_after": 1,
+    "benefit": {
+      "no_flip_req_s": 0.05623046167177098,
+      "with_flip_req_s": 0.10542412246508595,
+      "delta_req_s": 0.04919366079331497,
+      "improvement_percent": 87.48578498335779,
+      "extra_requests_per_minute": 2.951619647598898,
+      "ideal_extra_requests_formula": "delta_req_s * long_phase_duration_s",
+      "assumption": "Sufficient queued demand and zero transition cost; not a simulation result."
+    },
+    "gap_to_full_req_s": 0,
+    "reaches_full_layout": false,
+    "reaches_full_template_counts": true
+  }
+}

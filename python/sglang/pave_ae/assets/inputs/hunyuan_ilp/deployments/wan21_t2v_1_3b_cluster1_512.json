@@ -1,0 +1,1607 @@
+{
+  "schema_version": 1,
+  "kind": "deployment",
+  "generator": "wan2.1-t2v-1.3b",
+  "pe_model": "pe7b",
+  "scenario": "cluster1",
+  "input_tokens": 128,
+  "output_tokens": 512,
+  "kv_cache_tokens": 4096,
+  "denoising_steps_profiled": 50,
+  "capacity_model": "independent_stage_capacity_no_colocation_interference",
+  "network_assumption": "NVLink bundles within a node; inter-node transfer is not a bottleneck",
+  "profile_values_sha256": "14a5041d44ae969445d20485ca7f272cac690fcdf193d07e24c467c1ca9b2303",
+  "nodes": [
+    {
+      "name": "a100_80g-01",
+      "hardware": "a100_80g",
+      "gpu_count": 8,
+      "hbm_per_gpu_gb": 80
+    },
+    {
+      "name": "h100-01",
+      "hardware": "h100",
+      "gpu_count": 8,
+      "hbm_per_gpu_gb": 80
+    }
+  ],
+  "instances": [
+    {
+      "id": "a100_80g-01:gpu-0_1:PE_TP2_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "hardware": "a100_80g",
+      "template": "PE_TP2_Only",
+      "bundle_size": 2,
+      "memory_per_gpu_gb": 9.26001656836096,
+      "stages": {
+        "PE": {
+          "latency_s": 3.450678,
+          "capacity_req_s": 0.2897981208330653,
+          "memory_per_gpu_gb": 9.26001656836096,
+          "memory_components_per_gpu_gb": {
+            "weights": 7.01,
+            "cudagraph": 0.96,
+            "others": 1.04,
+            "kv_cache": 0.25001656836096
+          },
+          "profile_fields": [
+            "pe7b_a100_80g_nvlink_ttft_ms",
+            "pe7b_a100_80g_nvlink_tpot_ms",
+            "pe7b_a800_nvlink_memory_overhead_gb",
+            "pe7b_kvcache_per_token_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 20.963828,
+        "non_optimized_s": 29.624,
+        "profile_fields": {
+          "optimized": "pe7b_a800_nvlink_init_time_optimized_old_s",
+          "non_optimized": "pe7b_a800_nvlink_init_time_non_optimized_old_s"
+        },
+        "measurement_scope": "PE",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-2:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        2
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-3:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        3
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-4:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        4
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-5:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        5
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-6:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        6
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-7:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        7
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-0:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        0
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-1:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        1
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-2:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        2
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-3:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        3
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-4:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        4
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-5:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        5
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-6:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        6
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-7:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        7
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    }
+  ],
+  "solver": {
+    "optimal_throughput_req_s": 0.2186722546528309,
+    "capacity_tolerance_req_s": 1e-08,
+    "backend": "scipy.optimize.milp/HiGHS",
+    "phases": [
+      {
+        "phase": "max_throughput",
+        "status": "optimal",
+        "status_code": 0,
+        "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+        "elapsed_s": 0.012779699987731874,
+        "objective": -13.120335279169854,
+        "mip_dual_bound": -13.120335279169854,
+        "mip_gap": 0.0,
+        "time_limit_s": 120.0,
+        "variables": 157,
+        "integer_variables": 156,
+        "constraints": 39,
+        "has_incumbent": true
+      },
+      {
+        "phase": "min_instances_at_optimal_throughput",
+        "status": "optimal",
+        "status_code": 0,
+        "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+        "elapsed_s": 0.006357099977321923,
+        "objective": 15.0,
+        "mip_dual_bound": 15.0,
+        "mip_gap": 0.0,
+        "time_limit_s": 120.0,
+        "variables": 157,
+        "integer_variables": 156,
+        "constraints": 40,
+        "has_incumbent": true
+      },
+      {
+        "phase": "min_active_nodes",
+        "status": "optimal",
+        "status_code": 0,
+        "message": "Optimization terminated successfully. (HiGHS Status 7: Optimal)",
+        "elapsed_s": 0.006775399902835488,
+        "objective": 2.0,
+        "mip_dual_bound": 2.0,
+        "mip_gap": 0.0,
+        "time_limit_s": 120.0,
+        "variables": 157,
+        "integer_variables": 156,
+        "constraints": 41,
+        "has_incumbent": true
+      }
+    ],
+    "partition_variables": 20,
+    "template_count_variables": 136,
+    "selected_template_counts": {
+      "a100_80g/PE_TP2_Only": 1,
+      "a100_80g/DiT_VAE_Comb_SP1_Only": 6,
+      "h100/DiT_VAE_Comb_SP1_Only": 8
+    }
+  },
+  "rejected_templates": [],
+  "fragment_policy": "same_template_first",
+  "fragment_actions": [],
+  "cpu_te": {
+    "template": "TE_CPU",
+    "latency_s": 3.18908,
+    "capacity_per_instance_req_s": 0.31357005782231867,
+    "profile_field": "wan21_t2v_1_3b_aws_h100_cpu_encoder_duration_ms",
+    "canonical_field": "wan21_t2v_1_3b_aws_h100_cpu_encoder_duration_ms",
+    "hardware_reuse": [
+      "a100_40g",
+      "a100_80g",
+      "a800",
+      "h100"
+    ],
+    "memory_per_instance_gb": null,
+    "provisioning_assumption": "Sufficient CPU replicas are available; CPU memory is not profiled.",
+    "instances": 1,
+    "aggregate_capacity_req_s": 0.31357005782231867
+  },
+  "stage_capacities_req_s": {
+    "PE": 0.2897981208330653,
+    "DiT": 0.21867225465283108,
+    "VAE": 3.7604118040229295,
+    "TE": 0.31357005782231867
+  },
+  "throughput_req_s": 0.21867225465283108,
+  "bottlenecks": [
+    "DiT"
+  ],
+  "layout_sha256": "3781d6913c106f8a56b3b45956c9b0bbd345689154c332224636481e595284b8",
+  "core_instances": [
+    {
+      "id": "a100_80g-01:gpu-0_1:PE_TP2_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "hardware": "a100_80g",
+      "template": "PE_TP2_Only",
+      "bundle_size": 2,
+      "memory_per_gpu_gb": 9.26001656836096,
+      "stages": {
+        "PE": {
+          "latency_s": 3.450678,
+          "capacity_req_s": 0.2897981208330653,
+          "memory_per_gpu_gb": 9.26001656836096,
+          "memory_components_per_gpu_gb": {
+            "weights": 7.01,
+            "cudagraph": 0.96,
+            "others": 1.04,
+            "kv_cache": 0.25001656836096
+          },
+          "profile_fields": [
+            "pe7b_a100_80g_nvlink_ttft_ms",
+            "pe7b_a100_80g_nvlink_tpot_ms",
+            "pe7b_a800_nvlink_memory_overhead_gb",
+            "pe7b_kvcache_per_token_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 20.963828,
+        "non_optimized_s": 29.624,
+        "profile_fields": {
+          "optimized": "pe7b_a800_nvlink_init_time_optimized_old_s",
+          "non_optimized": "pe7b_a800_nvlink_init_time_non_optimized_old_s"
+        },
+        "measurement_scope": "PE",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-2:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        2
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-3:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        3
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-4:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        4
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-5:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        5
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-6:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        6
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "a100_80g-01:gpu-7:DiT_VAE_Comb_SP1_Only",
+      "node": "a100_80g-01",
+      "gpu_ids": [
+        7
+      ],
+      "hardware": "a100_80g",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 136.69571900000003,
+          "capacity_req_s": 0.007315518052178355,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 5.308166,
+          "capacity_req_s": 0.18838898406719007,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_a100_80g_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 30.963914,
+        "non_optimized_s": 30.963914,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_a100_80g_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-0:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        0
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-1:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        1
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-2:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        2
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-3:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        3
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-4:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        4
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-5:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        5
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-6:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        6
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    },
+    {
+      "id": "h100-01:gpu-7:DiT_VAE_Comb_SP1_Only",
+      "node": "h100-01",
+      "gpu_ids": [
+        7
+      ],
+      "hardware": "h100",
+      "template": "DiT_VAE_Comb_SP1_Only",
+      "bundle_size": 1,
+      "memory_per_gpu_gb": 16.1294,
+      "stages": {
+        "DiT": {
+          "latency_s": 45.772051,
+          "capacity_req_s": 0.021847393292470117,
+          "memory_per_gpu_gb": 5.0798000000000005,
+          "memory_components_per_gpu_gb": {
+            "weights": 2.64,
+            "runtime": 2.4398
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_denoiser_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_denoiser_memory_overhead_gb"
+          ]
+        },
+        "VAE": {
+          "latency_s": 3.041735,
+          "capacity_req_s": 0.32875973745247367,
+          "memory_per_gpu_gb": 11.0496,
+          "memory_components_per_gpu_gb": {
+            "weights": 0.27,
+            "runtime": 10.7796
+          },
+          "profile_fields": [
+            "wan21_t2v_1_3b_h100_nvlink_decoder_duration_ms",
+            "wan21_t2v_1_3b_a800_nvlink_decoder_memory_overhead_gb"
+          ]
+        }
+      },
+      "startup": {
+        "optimized_s": 29.284126,
+        "non_optimized_s": 29.54446,
+        "profile_fields": {
+          "optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_optimized_ms",
+          "non_optimized": "wan21_t2v_1_3b_h100_nvlink_init_time_non_optimized_ms"
+        },
+        "measurement_scope": "generator_pipeline",
+        "used_in_steady_state_objective": false
+      },
+      "origin": "ilp"
+    }
+  ],
+  "core_throughput_req_s": 0.21867225465283108
+}

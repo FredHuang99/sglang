@@ -1,0 +1,4 @@
+# The repository's root .gitignore ignores every *.csv and every directory named inputs/. This package's experiment
+# inputs (profiles, menus, deployments, flips), request files, run plans and the simulator's data are part of it.
+!*.csv
+!assets/inputs/
