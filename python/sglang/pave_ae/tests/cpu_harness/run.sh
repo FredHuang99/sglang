@@ -18,7 +18,7 @@ cat > "$WORK/cluster_cpu.json" <<JSON
 {"name": "cpu_harness", "orchestrator_host": "127.0.0.1", "orchestrator_port": 7290,
  "nodes": {"a100_80g-01": {"host": "127.0.0.1", "data_ip": "127.0.0.1", "agent_port": 7101},
            "h100-01": {"host": "127.0.0.1", "data_ip": "127.0.0.1", "agent_port": 7102}},
- "node_alias": {"a100_40g-01": "a100_80g-01"}, "cpu_te_node": "h100-01", "te_cpu_threads": 1, "python": "$PY",
+ "node_alias": {"a100_40g-01": "a100_80g-01"}, "cpu_te_node": "h100-01", "cpu_worker_cuda_visible": {"h100-01": ""}, "te_cpu_threads": 1, "python": "$PY",
  "env": {"PYTHONPATH": "$PYTHONPATH", "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1"},
  "models": {"pe7b": {"path": "/nonexistent"}, "qwen2.5-14b": {"path": "/nonexistent"},
             "wan2.1-t2v-1.3b": {"path": "$WORK/tinywan", "server_args": {"model_id": "Wan2.1-T2V-1.3B-Diffusers"}},

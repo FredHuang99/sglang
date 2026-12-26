@@ -287,7 +287,14 @@ class RealBackend(Backend):
             excl.append(self.cfg["orchestrator_cpus"])       # so are the orchestrator's
         exclude = ",".join(excl) or None
         t_req = time.time()
-        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=dict(self.cfg.get("env", {})),
+        env = dict(self.cfg.get("env", {}))
+        if not w.raw["gpu_ids"]:
+            # A CPU worker (the TE) still imports CUDA-aware SGLang modules; show it only a GPU this run owns, so that
+            # no stray CUDA context can land on a GPU used by someone else (cluster: cpu_worker_cuda_visible[node]).
+            vis = (self.cfg.get("cpu_worker_cuda_visible") or {}).get(w.node)
+            if vis is not None:
+                env["CUDA_VISIBLE_DEVICES"] = str(vis)
+        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=env,
                             log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)
         w.spawn_reply = rep
         if w.kind == "pe":

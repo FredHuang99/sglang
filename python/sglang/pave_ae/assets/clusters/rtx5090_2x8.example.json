@@ -11,6 +11,7 @@
  },
  "node_alias": {"a100_40g-01": "a100_80g-01"},
  "cpu_te_node": "h100-01",
+ "cpu_worker_cuda_visible": {"h100-01": "4"},
  "te_cpus": "0-23,64-87",
  "te_cpu_threads": 48,
  "python": "python3",
