@@ -99,12 +99,16 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=8)
     ap.add_argument("--workdir", default="/tmp/pave_fake")
     ap.add_argument("--te-slots", type=int, default=1, help="CPU TE slots (te_workers), alternating between the nodes")
+    ap.add_argument("--gpu-map", action="append", default=[], help="node=4,5,6,7: physical GPUs for that node's logical GPUs")
     a = ap.parse_args(argv)
     work = Path(a.workdir)
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     shim = os.environ.get("PYTHONPATH", "").split(":")[0] or str(Path(PACKAGE_DIR).parent)
     cluster = cluster_for(a.speed, shim, work)
+    for spec in a.gpu_map:
+        node, ids = spec.split("=", 1)
+        cluster["nodes"][node]["gpu_map"] = [int(x) for x in ids.split(",")]
     if a.te_slots > 1:
         names = list(cluster["nodes"])
         cluster.pop("cpu_te_node")

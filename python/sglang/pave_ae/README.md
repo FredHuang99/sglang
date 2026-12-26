@@ -72,13 +72,21 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    Rebuild an overlay later without measuring: `--from-measured inputs_here/profile_measured_HY_W21.json`;
    `--startup-from h100=a100_80g` takes start-up times from the other node (e.g. one node was busy with other jobs);
    `--cpu-te-min N` asks for N TE replicas.
+   A check on fewer GPUs than the stored two 8-GPU nodes needs its own allocations: `python -m sglang.pave_ae.resolve
+   solve --inputs inputs_here --pipeline HY_W21 --node a100_80g-01=a100_80g:8 --node h100-01=h100:4 --out in84`
+   solves them with the same ILP (only the templates the real backend runs) and writes them over the pipeline's case;
+   `resolve apply --case <name>` installs a stored solution from `assets/cases/` instead (identical on every machine).
+   Both remove the pipeline's cached menu plans, so Helix- and Cornserve-style do not run on the result. A node
+   whose free GPUs are not 0..n-1 gets `"gpu_map": [physical GPU per logical GPU]` in the cluster file (logical ids
+   are also what smoke/profile_tool/overhead take on that node).
 6. Simulator prediction for this cluster: `PAVE_AE_INPUTS=inputs_here PAVE_AE_REQUESTS=requests_here
    python -m sglang.pave_ae.runner matrix --backend profile --plan assets/plans/seed8_HY_W21_QW_W22.csv --out sim_here`.
 7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here [--status-repo <git dir>]`.
    A real run prints one progress line a minute (`progress_every_s` in the cluster file): run clock / stop time,
    arrived, finished and scored requests, flips so far, and busy/lanes/queued per stage.
    `assets/plans/rtx5090_HY_W21_check.csv`: the three HY_W21 runs (seed 8) of the RTX 5090 function check; its
-   sim_* columns come from the simulator on that cluster's re-profiled inputs.
+   sim_* columns come from the simulator on that cluster's re-profiled inputs. The 8 + 4 GPU variant uses
+   `clusters/rtx5090_8p4.example.json`, the case `cases/rtx5090_8p4` and `plans/rtx5090_8p4_HY_W21_check.csv`.
    Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
    A failed run is retried once; re-running skips finished runs. `runner fill` writes the real columns.
 

@@ -185,6 +185,16 @@ class RealBackend(Backend):
     def ncfg(self, node) -> dict:
         return self.cfg["nodes"][node]
 
+    def phys_gpus(self, node, gpu_ids) -> list[int]:
+        """Physical GPU indices of a placement. Placements use logical GPU ids 0..n-1 per node; a node's "gpu_map"
+        (cluster file) lists the physical GPU for each logical id, e.g. [4, 5, 6, 7] to use only GPUs 4-7."""
+        gmap = self.ncfg(node).get("gpu_map")
+        if not gmap:
+            return [int(g) for g in gpu_ids]
+        if any(not 0 <= int(g) < len(gmap) for g in gpu_ids):
+            raise RuntimeError(f"{node}: placement uses GPUs {list(gpu_ids)} but gpu_map has {len(gmap)} entries")
+        return [int(gmap[int(g)]) for g in gpu_ids]
+
     def agent(self, node) -> AgentClient:
         return RealBackend.shared["agents"][node]
 
@@ -319,7 +329,7 @@ class RealBackend(Backend):
             vis = (self.cfg.get("cpu_worker_cuda_visible") or {}).get(w.node)
             if vis is not None:
                 env["CUDA_VISIBLE_DEVICES"] = str(vis)
-        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=list(w.raw["gpu_ids"]), env=env,
+        rep = await ag.call("spawn", id=w.id, argv=argv, gpus=self.phys_gpus(w.node, w.raw["gpu_ids"]), env=env,
                             log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)
         w.spawn_reply = rep
         if w.kind == "pe":
@@ -329,7 +339,8 @@ class RealBackend(Backend):
         else:
             w.ready_info = await self._wait_ready(w)
             w.data = w.ready_info["data"]
-        rec = {"worker": w.id, "node": w.node, "template": w.raw["template"], "gpus": w.raw["gpu_ids"], "t_request": t_req,
+        rec = {"worker": w.id, "node": w.node, "template": w.raw["template"], "gpus": w.raw["gpu_ids"],
+               "physical_gpus": self.phys_gpus(w.node, w.raw["gpu_ids"]), "t_request": t_req,
                "t_spawn": rep["spawn_t"], "waited_for_gpus_s": rep.get("waited_for_gpus_s"), "binding": rep.get("binding"),
                "t_ready": time.time(), "startup_s": time.time() - rep["spawn_t"],
                "worker_load_s": (w.ready_info or {}).get("load_s"), "data": (w.data or {}).get("transport")}
