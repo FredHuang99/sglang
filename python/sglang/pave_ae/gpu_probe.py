@@ -1,24 +1,27 @@
-"""GPU check before a timed run: how CUDA numbers the GPUs next to nvidia-smi, and bf16 matmul speed per GPU.
+"""GPU check before a timed run, done the way the workers use GPUs: one process per GPU with CUDA_VISIBLE_DEVICES=<n>.
 
-Why: the workers select a GPU with CUDA_VISIBLE_DEVICES=<n> and the SGLang diffusion runtime also asks NVML about
-GPU <n>, so CUDA's device n and nvidia-smi's GPU n must be the same card. A GPU that failed (e.g. "Unable to
-determine the device handle") can shift CUDA's numbering of the GPUs after it. Locked clocks or throttling show up
-as a lower matmul rate than the other cards of the same model. A GPU already holding more than --busy-mib of
-memory (someone else's job) is listed but not benchmarked.
+For every nvidia-smi index n asked for, a child process with CUDA_VISIBLE_DEVICES=n reports which card it got (PCI
+bus) and its bf16 matmul rate. That card must be nvidia-smi's GPU n: the workers select GPUs this way and the SGLang
+diffusion runtime also asks NVML about GPU n. A failed card can break CUDA for processes that see it, or shift the
+numbering of the cards after it; locked clocks or throttling show up as a lower rate than the other cards of the same
+model. A GPU already holding more than --busy-mib of memory (someone else's job) is not benchmarked.
 
   python -m sglang.pave_ae.gpu_probe --gpus 0,1,2,3,4,5,7 [--seconds 3] [--size 8192]
 """
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import subprocess
+import sys
 import threading
 import time
 
 
 def smi_rows() -> dict:
-    """nvidia-smi index -> {bus, uuid, used_mib, max_sm_mhz, power_limit_w} (GPUs nvidia-smi can still read)."""
-    q = "index,pci.bus_id,uuid,memory.used,clocks.max.sm,power.limit"
+    """nvidia-smi index -> {bus, used_mib, max_sm_mhz, power_limit_w} (GPUs nvidia-smi can still read)."""
+    q = "index,pci.bus_id,memory.used,clocks.max.sm,power.limit"
     try:
         out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=60).stdout
@@ -27,105 +30,108 @@ def smi_rows() -> dict:
     rows = {}
     for line in out.splitlines():
         p = [x.strip() for x in line.split(",")]
-        if len(p) == 6 and p[0].isdigit():
-            rows[int(p[0])] = {"bus": p[1].lower()[-12:], "uuid": p[2].lower().removeprefix("gpu-"),
-                               "used_mib": float(p[3]) if p[3].replace(".", "").isdigit() else 0.0,
-                               "max_sm_mhz": p[4], "power_limit_w": p[5]}
+        if len(p) == 5 and p[0].isdigit():
+            try:
+                used = float(p[2])
+            except ValueError:
+                used = 0.0
+            rows[int(p[0])] = {"bus": p[1].lower()[-12:], "used_mib": used, "max_sm_mhz": p[3], "power_limit_w": p[4]}
     return rows
 
 
 def smi_clock(index: int) -> str:
     try:
         return subprocess.run(["nvidia-smi", "-i", str(index), "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
-                              capture_output=True, text=True, timeout=30).stdout.strip()
+                              capture_output=True, text=True, timeout=30).stdout.strip() or "?"
     except (OSError, subprocess.TimeoutExpired):
         return "?"
 
 
-def cuda_devices(torch) -> list[dict]:
-    """CUDA's numbering as a worker sees it (no CUDA_VISIBLE_DEVICES): uuid and PCI bus of every device."""
-    devs = []
-    for i in range(torch.cuda.device_count()):
-        try:
-            p = torch.cuda.get_device_properties(i)
-            bus = None
-            if hasattr(p, "pci_bus_id"):
-                bus = f"{getattr(p, 'pci_domain_id', 0):08x}:{p.pci_bus_id:02x}:{getattr(p, 'pci_device_id', 0):02x}.0"[-12:]
-            devs.append({"cuda": i, "name": p.name, "uuid": str(getattr(p, "uuid", "")).lower().removeprefix("gpu-"),
-                         "bus": bus})
-        except Exception as exc:  # a failed card may still be counted but not usable
-            devs.append({"cuda": i, "error": repr(exc)})
-    return devs
-
-
-def bench(torch, cuda_index: int, smi_index: int | None, size: int, seconds: float) -> tuple[float, str]:
-    dev = f"cuda:{cuda_index}"
-    a = torch.randn(size, size, device=dev, dtype=torch.bfloat16)
-    b = torch.randn(size, size, device=dev, dtype=torch.bfloat16)
+def child(index: int, size: int, seconds: float) -> dict:
+    """Runs with CUDA_VISIBLE_DEVICES=index: which card is CUDA device 0, and how fast is it."""
+    import torch
+    if torch.cuda.device_count() < 1:
+        return {"ok": False, "error": "CUDA sees no device"}
+    p = torch.cuda.get_device_properties(0)
+    bus = None
+    if hasattr(p, "pci_bus_id"):
+        bus = f"{getattr(p, 'pci_domain_id', 0):08x}:{p.pci_bus_id:02x}:{getattr(p, 'pci_device_id', 0):02x}.0"[-12:]
+    a = torch.randn(size, size, device="cuda:0", dtype=torch.bfloat16)
+    b = torch.randn(size, size, device="cuda:0", dtype=torch.bfloat16)
     for _ in range(5):
         a @ b
-    torch.cuda.synchronize(dev)
+    torch.cuda.synchronize(0)
     clock = {}
-    if smi_index is not None:
-        t = threading.Timer(seconds / 2, lambda: clock.setdefault("sm", smi_clock(smi_index)))
-        t.start()
+    timer = threading.Timer(seconds / 2, lambda: clock.setdefault("sm", smi_clock(index)))
+    timer.start()
     n, t0 = 0, time.perf_counter()
     while time.perf_counter() - t0 < seconds:
         for _ in range(10):
             a @ b
-        torch.cuda.synchronize(dev)
+        torch.cuda.synchronize(0)
         n += 10
     dt = time.perf_counter() - t0
-    if smi_index is not None:
-        t.join()
-    del a, b
-    torch.cuda.empty_cache()
-    return 2 * size ** 3 * n / dt / 1e12, clock.get("sm", "?")
+    timer.join()
+    return {"ok": True, "name": p.name, "bus": bus, "tflops": 2 * size ** 3 * n / dt / 1e12, "sm": clock.get("sm", "?")}
+
+
+def run_child(k: int, a) -> dict:
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(k))
+    cmd = [sys.executable, "-m", f"{__package__}.gpu_probe", "--child", str(k), "--size", str(a.size),
+           "--seconds", str(a.seconds)]
+    try:
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120 + 2 * a.seconds)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timed out"}
+    line = next((ln for ln in out.stdout.splitlines() if ln.startswith("PROBE_RESULT ")), None)
+    if line:
+        return json.loads(line[len("PROBE_RESULT "):])
+    return {"ok": False, "error": (out.stderr.strip().splitlines() or ["no output"])[-1][:200]}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gpus", default=None, help="nvidia-smi indices to benchmark, e.g. 0,1,2,3,4,5,7 (default: all)")
+    ap.add_argument("--gpus", default=None, help="nvidia-smi indices, e.g. 0,1,2,3,4,5,7 (default: all nvidia-smi lists)")
     ap.add_argument("--seconds", type=float, default=3.0)
     ap.add_argument("--size", type=int, default=8192)
     ap.add_argument("--busy-mib", type=float, default=1024.0)
+    ap.add_argument("--child", type=int, default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    import torch
+    if a.child is not None:
+        try:
+            res = child(a.child, a.size, a.seconds)
+        except Exception as exc:
+            res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"}
+        print("PROBE_RESULT " + json.dumps(res), flush=True)
+        return
     smi = smi_rows()
-    devs = cuda_devices(torch)
-    print(f"nvidia-smi reads {len(smi)} GPUs: {sorted(smi)}; CUDA counts {len(devs)} devices")
-    by_uuid = {r["uuid"]: k for k, r in smi.items()}
-    by_bus = {r["bus"]: k for k, r in smi.items()}
-    cuda_of = {}
-    for d in devs:
-        if "error" in d:
-            print(f"  CUDA {d['cuda']}: cannot be read ({d['error'][:120]})")
-            continue
-        k = by_uuid.get(d["uuid"]) if d["uuid"] else None
-        if k is None and d["bus"]:
-            k = by_bus.get(d["bus"])
-        cuda_of[k] = d["cuda"]
-        same = "same number" if k == d["cuda"] else "DIFFERENT NUMBER"
-        print(f"  CUDA {d['cuda']} = nvidia-smi GPU {k} (bus {smi.get(k, {}).get('bus', d['bus'])}): {same}")
     wanted = [int(x) for x in a.gpus.split(",")] if a.gpus else sorted(smi)
-    print(f"bf16 {a.size}x{a.size} matmul, {a.seconds:g} s per GPU:")
+    print(f"nvidia-smi reads {len(smi)} GPUs: {sorted(smi)}. One process per GPU with CUDA_VISIBLE_DEVICES=<n>, "
+          f"bf16 {a.size}x{a.size} matmul for {a.seconds:g} s:")
+    by_bus = {row["bus"]: j for j, row in smi.items()}
     for k in wanted:
         r = smi.get(k)
-        if r is None:
-            print(f"  GPU {k}: nvidia-smi cannot read it -> do not use")
-            continue
-        if k not in cuda_of:
-            print(f"  GPU {k}: CUDA does not see it -> do not use")
-            continue
-        if cuda_of[k] != k:
-            print(f"  GPU {k}: CUDA calls it {cuda_of[k]} -> do not use (workers would pick the wrong card)")
+        if r is None:                   # a failed card: where does CUDA's number k land now?
+            res = run_child(k, a)
+            got = by_bus.get(res.get("bus")) if res.get("ok") else None
+            where = (f"CUDA_VISIBLE_DEVICES={k} gives nvidia-smi's GPU {got} (bus {res['bus']})" if got is not None
+                     else f"CUDA_VISIBLE_DEVICES={k} fails ({res.get('error')})" if not res.get("ok")
+                     else f"CUDA_VISIBLE_DEVICES={k} gives a card on bus {res.get('bus')}")
+            print(f"  GPU {k}: nvidia-smi cannot read it -> do not use; {where}", flush=True)
             continue
         if r["used_mib"] > a.busy_mib:
-            print(f"  GPU {k}: busy ({r['used_mib']:.0f} MiB in use by someone) -> not benchmarked")
+            print(f"  GPU {k}: busy ({r['used_mib']:.0f} MiB in use by someone) -> not benchmarked", flush=True)
             continue
-        tf, sm = bench(torch, cuda_of[k], k, a.size, a.seconds)
-        print(f"  GPU {k}: {tf:6.1f} TFLOPS, SM clock under load {sm} MHz (max {r['max_sm_mhz']} MHz, "
-              f"power limit {r['power_limit_w']} W)", flush=True)
+        res = run_child(k, a)
+        if not res.get("ok"):
+            print(f"  GPU {k}: CUDA fails with CUDA_VISIBLE_DEVICES={k} ({res.get('error')}) -> do not use", flush=True)
+        elif res.get("bus") and res["bus"] != r["bus"]:
+            print(f"  GPU {k}: CUDA_VISIBLE_DEVICES={k} gives the card on bus {res['bus']}, nvidia-smi's GPU {k} is on "
+                  f"bus {r['bus']} -> do not use (workers would pick the wrong card)", flush=True)
+        else:
+            same = "same card" if res.get("bus") else "card not checked (old torch)"
+            print(f"  GPU {k}: {res['tflops']:6.1f} TFLOPS, SM clock under load {res['sm']} MHz (max {r['max_sm_mhz']} MHz, "
+                  f"power limit {r['power_limit_w']} W), {same}", flush=True)
 
 
 if __name__ == "__main__":
