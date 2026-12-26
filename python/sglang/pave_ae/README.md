@@ -86,7 +86,8 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    arrived, finished and scored requests, flips so far, and busy/lanes/queued per stage.
    `assets/plans/rtx5090_HY_W21_check.csv`: the three HY_W21 runs (seed 8) of the RTX 5090 function check; its
    sim_* columns come from the simulator on that cluster's re-profiled inputs. The 8 + 4 GPU variant uses
-   `clusters/rtx5090_8p4.example.json`, the case `cases/rtx5090_8p4` and `plans/rtx5090_8p4_HY_W21_check.csv`.
+   `clusters/rtx5090_8p4.example.json`, the case `cases/rtx5090_8p4` and `plans/rtx5090_8p4_HY_W21_check.csv`
+   (.35 GPUs 4-7); the 8 + 3 variant the same names with `8p3` (.35 GPUs 5-7).
    Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
    A failed run is retried once; re-running skips finished runs. `runner fill` writes the real columns.
 
