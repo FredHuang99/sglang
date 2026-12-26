@@ -4,16 +4,17 @@
   role denoiser : DiT lane only (DiT_SP<n>_Only).
   role dit_vae  : DiT and VAE lanes (DiT_VAE_Comb_SP<n>_Only).
 
-One GPU (SP1): the DiT and VAE lanes run on their own CUDA streams, concurrently like the simulator's two lanes of one
-placement.
+DiT and VAE take turns on a DiT+VAE worker: one job at a time, a VAE job first; a VAE job that arrives during a DiT
+job runs at that DiT's next denoising step boundary (it waits at most one step; the DiT waits for it). Running them
+concurrently on two CUDA streams of one GPU saves nothing: measured on an RTX 5090 (HY-W21, 480x832x81), a VAE during a
+DiT hid 5.5% of its time, ran 2.5x slower than alone, and the DiT still lost about the VAE's time alone.
 
 n GPUs (--sp n, the SP2/SP4 templates): one process per GPU. This process is rank 0, the leader (control socket, data
 plane); it starts ranks 1..n-1, the followers, with the same arguments. Every rank runs every job, through SGLang's
 sequence parallelism: the DiT's attention is split over the n GPUs (Ulysses), the VAE decode by height (parallel
 decode). The leader announces each job to the followers (a small pickled header over the group's CPU/gloo group, the
 input tensors over its GPU/NCCL group) and, at every denoising step boundary, tells them whether to stop there (pause)
-and whether to run a VAE job first. So all ranks issue the same collectives in the same order on one communicator:
-the DiT and VAE of an n-GPU worker take turns (a VAE job waits at most one denoising step, then the DiT waits for it).
+and whether to run a VAE job first. So all ranks issue the same collectives in the same order on one communicator.
 An error inside that lockstep, or a rank that exits, ends the whole worker (the backend sees the error or the exit).
 
 Control: a DEALER socket (identity = worker id) to the orchestrator's ROUTER; small JSON messages only.
@@ -311,6 +312,7 @@ class DiffusionWorker:
         self.rank = int(a.rank)
         self.sp = int(a.sp)
         self.leader = self.rank == 0
+        self.turns = self.sp > 1 or a.role == "dit_vae"      # one job loop (_job_loop) instead of a thread per lane
         self.outbox: "queue.Queue[dict]" = queue.Queue()
         self.lanes: dict[str, "queue.Queue[Job]"] = {}
         self.jobs: dict[str, Job] = {}
@@ -322,8 +324,8 @@ class DiffusionWorker:
         self.followers: dict[int, subprocess.Popen] = {}
         self.inbox: "queue.Queue | None" = None
         self.pending = {"DiT": deque(), "VAE": deque()}
-        self.sp_exit = False
-        self.sp_thread = None
+        self.jobs_end = False
+        self.job_thread = None
         self.sp_checks_left = SP_CHECKS
         self.vae_thread: ThreadPoolExecutor | None = None
         self._vae_stream = None
@@ -371,8 +373,9 @@ class DiffusionWorker:
                     raise RuntimeError(f"sequence-parallel group has {g.world_size} ranks, expected {self.sp}")
                 self.group = SpGroup(self.rank, self.sp, g.cpu_group, g.device_group, g.ranks[0], self.device)
         self.lane_names = {"encoder": ["TE"], "denoiser": ["DiT"], "dit_vae": ["DiT", "VAE"]}[self.a.role]
-        if self.sp > 1:
+        if self.turns:
             self.vae_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lane-VAE")
+        if self.sp > 1:
             self.group.barrier()     # every rank has its model
         self.load_s = time.time() - t0
         if not self.leader:
@@ -386,12 +389,12 @@ class DiffusionWorker:
         log(f"loaded {self.a.model_path} role={self.a.role} device={self.device} fake={self.a.fake} "
             f"{'gpus=' + str(self.sp) + ' (sequence parallel) ' if self.sp > 1 else ''}in {self.load_s:.1f}s; "
             f"data plane {self.data.transport} pinned={self.data.buf.pin_memory_status}")
-        if self.sp > 1:
+        if self.turns:
             self.inbox = queue.Queue()
             for lane in self.lane_names:
                 self.lanes[lane] = self.inbox
-            self.sp_thread = threading.Thread(target=self._sp_loop, name="lane-sp", daemon=True)
-            self.sp_thread.start()
+            self.job_thread = threading.Thread(target=self._job_loop, name="jobs", daemon=True)
+            self.job_thread.start()
             return
         for lane in self.lane_names:
             q: "queue.Queue[Job]" = queue.Queue()
@@ -470,7 +473,7 @@ class DiffusionWorker:
         if self.a.fake and lane == "TE":
             fn = self.fake_te
         else:
-            fn = {"TE": self.run_te, "DiT": self.run_dit, "VAE": self.run_vae}[lane]
+            fn = {"TE": self.run_te, "DiT": self.run_dit}[lane]
         while True:
             job = q.get()
             if job is None:
@@ -552,7 +555,7 @@ class DiffusionWorker:
         self.send(reply)
 
     def run_dit(self, job: Job, stream):
-        """One GPU: the whole DiT job on this lane."""
+        """DiT-only worker on one GPU: the whole DiT job on this lane."""
         h = job.header
         t0 = time.time()
         tensors = self._inputs(h, stream)
@@ -570,16 +573,6 @@ class DiffusionWorker:
             stream.synchronize()
         rep.join()
         self._dit_report(job, h, t0, time.time(), outcome, stream)
-
-    def run_vae(self, job: Job, stream):
-        """One GPU: the whole VAE job on this lane."""
-        h = job.header
-        t0 = time.time()
-        tensors = self._inputs(h, stream)
-        out = self._vae_compute(h, tensors)
-        if stream is not None:
-            stream.synchronize()
-        self._vae_report(job, h, t0, time.time(), out)
 
     # ------------------------------------------------------------------ DiT and VAE compute (every rank) and reports (leader)
     def _dit_compute(self, h: dict, tensors: dict, decide) -> dict:
@@ -694,8 +687,8 @@ class DiffusionWorker:
                 saved = None
         self.send({"op": "video", "job": job_id, "request_id": h["request_id"], "sha256": digest, "sample": saved})
 
-    # ------------------------------------------------------------------ n-GPU worker: leader
-    def _sp_take(self, wait_s: float | None = None, vae_only: bool = False):
+    # ------------------------------------------------------------------ DiT+VAE workers and n-GPU workers: the job loop (leader)
+    def _next_job(self, wait_s: float | None = None, vae_only: bool = False):
         """Move arrived jobs to the pending lists and return the next one: a VAE job first (it is short, and its
         request is otherwise finished), else a DiT job (not with vae_only: at a DiT step boundary). None: nothing
         within wait_s (None: no waiting); _EXIT after a shutdown once nothing is pending."""
@@ -703,7 +696,7 @@ class DiffusionWorker:
 
         def accept(j):
             if j is None:
-                self.sp_exit = True
+                self.jobs_end = True
             else:
                 self.pending[j.lane].append(j)
         while True:
@@ -718,7 +711,7 @@ class DiffusionWorker:
                 return None
             if self.pending["DiT"]:
                 return self.pending["DiT"].popleft()
-            if self.sp_exit:
+            if self.jobs_end:
                 return _EXIT
             left = None if deadline is None else deadline - time.time()
             if left is None or left <= 0:
@@ -728,10 +721,11 @@ class DiffusionWorker:
             except queue.Empty:
                 return None
 
-    def _sp_loop(self):
-        """Leader's job loop: announces each job to the followers and runs it with them. A failure of the lockstep
-        (a broadcast, a collective inside the model) stops the worker; a job whose inputs cannot be read, or whose
-        result cannot be staged, fails alone."""
+    def _job_loop(self):
+        """One job at a time, a VAE job first; a VAE job that arrives during a DiT job runs at its next step boundary.
+        n GPUs: each job is announced to the followers and run with them; a failure of that lockstep (a broadcast, a
+        collective inside the model) stops the worker. A job whose inputs cannot be read, or whose result cannot be
+        staged, fails alone; on one GPU so does a job whose compute fails."""
         import torch
         stream = None
         job = None
@@ -740,27 +734,30 @@ class DiffusionWorker:
                 torch.cuda.set_device(self.device)
                 stream = torch.cuda.Stream(self.device)
             while True:
-                job = self._sp_take(wait_s=SP_HEARTBEAT_S)
+                job = self._next_job(wait_s=SP_HEARTBEAT_S)
                 if job is _EXIT:
-                    self.group.obj({"op": "exit"})
+                    if self.group is not None:
+                        self.group.obj({"op": "exit"})
                     return
                 if job is None:
-                    self.group.obj({"op": "noop"})
+                    if self.group is not None:
+                        self.group.obj({"op": "noop"})
                     continue
                 try:
                     if job.lane == "VAE":
-                        self.group.obj({"op": "job", "lane": "VAE", "h": job.header})
+                        if self.group is not None:
+                            self.group.obj({"op": "job", "lane": "VAE", "h": job.header})
                         self._on_vae_thread(self._vae_lead, job)
                     else:
                         with (torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()):
-                            self._sp_dit(job, stream)
+                            self._dit_turn(job, stream)
                 finally:
                     self.jobs.pop(job.id, None)
                 job = None
         except BaseException as exc:
             self._fatal(job if isinstance(job, Job) else None, exc)
 
-    def _sp_dit(self, job: Job, stream):
+    def _dit_turn(self, job: Job, stream):
         h = job.header
         t0 = time.time()
         try:
@@ -774,22 +771,28 @@ class DiffusionWorker:
         def decide(i: int) -> bool:
             rep(i)
             stop = job.pause.is_set() or (stop_after is not None and i + 1 - start >= stop_after)
-            vae = self._sp_take(vae_only=True)
-            self.group.obj({"op": "step", "i": i, "stop": stop, "vae": vae.header if vae is not None else None})
+            vae = self._next_job(vae_only=True)
+            if self.group is not None:
+                self.group.obj({"op": "step", "i": i, "stop": stop, "vae": vae.header if vae is not None else None})
             if vae is not None:
                 if stream is not None:
-                    stream.synchronize()     # this step's collectives are done before the VAE's start
-                self._sp_vae(vae)
+                    stream.synchronize()     # this step's kernels (and collectives) are done before the VAE's start
+                self._vae_turn(vae)
             return stop
         try:
-            self.group.obj({"op": "job", "lane": "DiT", "h": h})
-            self.group.tensors(tensors)
+            if self.group is not None:
+                self.group.obj({"op": "job", "lane": "DiT", "h": h})
+                self.group.tensors(tensors)
             outcome = self._dit_compute(h, tensors, decide)
             if stream is not None:
                 stream.synchronize()
             self._sp_check(outcome, "the denoised latents")
-        except BaseException as exc:
-            self._fatal(job, exc)
+        except Exception as exc:
+            if self.group is not None:
+                self._fatal(job, exc)
+            rep.stop()
+            self._job_error(job, exc, t0)
+            return
         rep.stop()
         rep.join()
         try:
@@ -798,8 +801,8 @@ class DiffusionWorker:
         except Exception as exc:
             self._job_error(job, exc, t0)
 
-    def _sp_vae(self, job: Job):
-        """Leader, after announcing the VAE job (idle, or at a DiT step boundary): every rank runs it now."""
+    def _vae_turn(self, job: Job):
+        """At a DiT step boundary (n GPUs: announced in the step message): run the VAE job now."""
         try:
             self._on_vae_thread(self._vae_lead, job)
         finally:
@@ -812,17 +815,22 @@ class DiffusionWorker:
         try:
             tensors = self._inputs(h, stream)
         except Exception as exc:
-            self.group.tensors(None)                    # the followers drop the job too
+            if self.group is not None:
+                self.group.tensors(None)                # the followers drop the job too
             self._job_error(job, exc, t0)
             return
         try:
-            self.group.tensors(tensors)
+            if self.group is not None:
+                self.group.tensors(tensors)
             out = self._vae_compute(h, tensors)
             if stream is not None:
                 stream.synchronize()
             self._sp_check(out, "the decoded video")
-        except BaseException as exc:
-            self._fatal(job, exc)
+        except Exception as exc:
+            if self.group is not None:
+                self._fatal(job, exc)
+            self._job_error(job, exc, t0)
+            return
         try:
             self._vae_report(job, h, t0, time.time(), out)
             self.stats["jobs"] += 1
@@ -884,10 +892,10 @@ class DiffusionWorker:
             self._vae_stream.synchronize()
         self._sp_check(out, "the decoded video")
 
-    # ------------------------------------------------------------------ n-GPU worker: shared
+    # ------------------------------------------------------------------ the VAE thread; n-GPU result checks
     def _on_vae_thread(self, fn, *args):
         """Run fn on this rank's VAE thread (own CUDA stream and thread-local state: autocast, grad mode) and wait for
-        it. VAE jobs of an n-GPU worker run there, also at a DiT step boundary, while the DiT's thread waits."""
+        it. VAE jobs run there, also at a DiT step boundary, while the DiT's thread waits."""
         return self.vae_thread.submit(self._in_vae_context, fn, *args).result()
 
     def _in_vae_context(self, fn, *args):
@@ -1047,9 +1055,9 @@ class DiffusionWorker:
                 except queue.Empty:
                     break
                 sock.send(json.dumps(msg).encode())
-        if self.sp_thread is not None:          # the followers leave with the leader
+        if self.job_thread is not None:          # the followers leave with the leader
             self.inbox.put(None)
-            self.sp_thread.join(timeout=10.0)
+            self.job_thread.join(timeout=10.0)
         sock.close()
         ctx.term()
         self.data.close()

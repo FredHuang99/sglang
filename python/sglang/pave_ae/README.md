@@ -13,11 +13,13 @@ built so that the only difference from the simulator is where time comes from.
   reproduces the simulator request for request (`tests/test_parity.py`: 24/24 runs identical).
 - `backends/real.py` — GPU workers: SGLang PE servers (TP1/TP2, cuda graphs for batch size 1, one request at a
   time, greedy, exact rewrite lengths), a CPU text-encoder worker and DiT / DiT+VAE workers (`workers/diffusion.py`,
-  on the disaggregation roles). A DiT_VAE_Comb_SP2/SP4 placement (Cornserve-style on HY-W21 creates them at flips)
-  is one worker over its 2 / 4 GPUs: one process per GPU, SGLang's sequence parallelism (Ulysses attention, parallel
-  VAE decode); rank 0 takes the jobs and tells the other ranks what to run, in the same order on every rank, so the
-  DiT and VAE of such a worker take turns (a VAE job runs at the next denoising step boundary). During a run, a
-  worker that exits or a job without progress for `stall_timeout_s` (900 s) fails the run (the matrix retries it).
+  on the disaggregation roles). On a DiT+VAE worker the DiT and VAE take turns: a VAE job that arrives during a DiT
+  job runs at its next denoising step boundary (two concurrent CUDA streams hid only 5.5% of the VAE's time on an
+  RTX 5090 and made the VAE 2.5x slower). A DiT_VAE_Comb_SP2/SP4 placement (Cornserve-style on HY-W21 creates them at
+  flips) is one worker over its 2 / 4 GPUs: one process per GPU, SGLang's sequence parallelism (Ulysses attention,
+  parallel VAE decode); rank 0 takes the jobs and tells the other ranks what to run, in the same order on every rank.
+  During a run, a worker that exits or a job without progress for `stall_timeout_s` (900 s) fails the run (the
+  matrix retries it).
 - DiT migration: `multimodal_gen/.../stages/denoising.py` stops at a denoising-step boundary on request and
   exports latents + the multistep (UniPC) solver state; the destination resumes at that step.
 - PE migration: the request is aborted and re-prefilled on the destination with its prompt + produced tokens.
@@ -72,9 +74,9 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    `pe_migrate.ok` all true. `--steps sp --node0 <A> --sp-gpus 0,1` (then `0,1,2,3`) checks an n-GPU DiT+VAE worker:
    a full request, its warm-up, a VAE job during another request's DiT on that worker (it must finish first) and
    pause/resume on it; expect `sp ok` (every video equal to the first one). `--steps overlap --node0 <A> --gpu0 0`
-   measures, on a one-GPU DiT+VAE worker, how much of a VAE job's time its two-stream concurrency with a DiT hides
-   (`vae_hidden`: 1 all, 0 none); the sp step reports the same number for an n-GPU worker, where the VAE takes a
-   turn between denoising steps (about 0 by design).
+   measures what a VAE job sent during a DiT on a one-GPU DiT+VAE worker costs that DiT (`vae_hidden`: 1 nothing,
+   0 the VAE's time alone; about 0 since the VAE takes a turn at a step boundary) and how long the VAE takes; the sp
+   step reports the same for an n-GPU worker.
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`

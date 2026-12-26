@@ -12,8 +12,9 @@ migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed 
 pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
            with prompt + produced tokens, asking for exactly the rest
 overlap    a one-GPU DiT+VAE worker on node0's --gpu0: DiT and VAE alone, then twice a VAE job sent at step 10 of a DiT
-           job on the same worker (their two CUDA streams run concurrently): how much of the VAE's time the concurrency
-           hides (vae_hidden 1: all; 0: the DiT got slower by as much as the VAE takes alone)
+           job on the same worker: how much of the VAE's time is hidden (vae_hidden 1: all; 0: the DiT got slower by as
+           much as the VAE takes alone) and how long the VAE took. The worker runs the VAE at the next step boundary,
+           so expect vae_hidden about 0 and the VAE about as fast as alone
 sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>_Only, sequence parallel): a full
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
            worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
@@ -128,7 +129,7 @@ async def dit_with_vae(be, w, rid, vae_rid, after_steps, slow):
 
 
 async def overlap_checks(be, a, cluster, node0) -> dict:
-    """One-GPU DiT+VAE worker: how much of a VAE job's time the two-stream concurrency hides when it runs during a DiT."""
+    """One-GPU DiT+VAE worker: what a VAE job that arrives during a DiT costs that DiT, and how long the VAE takes."""
     te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
     w = be._new_handle(raw_of(node0, [a.gpu0], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
     await asyncio.gather(be._launch(te), be._launch(w))
