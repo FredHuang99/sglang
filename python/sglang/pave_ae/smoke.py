@@ -13,8 +13,8 @@ pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 token
            with prompt + produced tokens, asking for exactly the rest
 sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>_Only, sequence parallel): a full
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
-           worker (it must finish at a step boundary, before that DiT), and a DiT paused at step 10 and resumed on the
-           same worker; every video must equal the first one
+           worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
+           same worker, and one paused by the engine's pause message and resumed; every video must equal the first
 Writes smoke_<time>.json.
 """
 from __future__ import annotations
@@ -153,8 +153,30 @@ async def sp_checks(be, a, cluster, node0) -> dict:
     out["pause_resume"] = await full_request(be, "sp4", te, sp, sp, pause_at=10, resume_on=sp)
     out["pause_resume"]["same_video"] = out["pause_resume"]["sha256"] == ref
     print("sp pause/resume", json.dumps(out["pause_resume"]), flush=True)
+
+    # The engine's pause message (end of a run; PAVE's migration): every rank stops at the next step boundary.
+    res = await be._job(te, "TE", be._te_header("sp5", prompt, seed))
+    be._note_te("sp5", te, res)
+    await be._ensure_inputs("sp5", "DiT", sp)
+    steps5 = []
+    fut = be._start_job(sp, "DiT", dict(be._dit_header("sp5", sp, 0, "p0"), **slow), job_id="sp5.DiT.p0",
+                        on_step=lambda h: steps5.append(h["step"]))
+    while len(steps5) < 3 and not fut.done():
+        await asyncio.sleep(0.02)
+    asked_at = len(steps5)
+    be._ctl_send(sp, {"op": "pause", "job": "sp5.DiT.p0"})
+    res5 = await fut
+    be._note_dit("sp5", sp, res5)
+    k = int(res5["step"]) if res5["op"] == "paused" else None
+    if k is not None:
+        await be._ensure_inputs("sp5", "DiT", sp)
+        res5 = await be._job(sp, "DiT", be._dit_header("sp5", sp, k, "p1"))
+        be._note_dit("sp5", sp, res5)
+    _, sha5 = await vae_job(be, "sp5", sp, save=False)
+    out["pause_message"] = {"asked_after_steps": asked_at, "paused_at": k, "same_video": sha5 == ref}
+    print("sp pause message", json.dumps(out["pause_message"]), flush=True)
     out["ok"] = bool(ref) and out["vae_during_dit"]["vae_before_dit_end"] and out["vae_during_dit"]["same_video"] \
-        and out["pause_resume"]["same_video"]
+        and out["pause_resume"]["same_video"] and k is not None and out["pause_message"]["same_video"]
     await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, sp)))
     print("sp ok" if out["ok"] else "sp FAILED", flush=True)
     return out
