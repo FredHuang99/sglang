@@ -1,6 +1,6 @@
 {
  "name": "rtx5090_2x8",
- "comment": "Two 8x RTX 5090 machines (PCIe, no NVLink). .36 plays the A100 node and runs the orchestrator; .35 plays the H100 node and the CPU TE. All traffic on the RoCE link 192.168.200.0/24 (the 10.156.154.x network is 1 Gb/s). GPUs 0-3 are on NUMA node 0 (CPUs 0-31,64-95), GPUs 4-7 and the NIC on NUMA node 1 (CPUs 32-63,96-127). Paths are inside the pave_ae container: /models = the model folder (read-only; /data/hhy/models on .36, /scratch/hhy/models on .35), /pave = /scratch/hhy/pave. Image lmsysorg/sglang:v0.5.10rc0 (same pins as this branch). PE TP2 runs without custom all-reduce (no NVLink/P2P on these PCIe boxes). Weights are copied to /dev/shm at start.",
+ "comment": "Two 8x RTX 5090 machines (PCIe, no NVLink). .36 plays the A100 node and runs the orchestrator and the CPU TE (cores 4-31,68-95; .35's CPU is shared with other users' jobs, which would make TE times vary); .35 plays the H100 node. All traffic on the RoCE link 192.168.200.0/24 (the 10.156.154.x network is 1 Gb/s). GPUs 0-3 are on NUMA node 0 (CPUs 0-31,64-95), GPUs 4-7 and the NIC on NUMA node 1 (CPUs 32-63,96-127). Paths are inside the pave_ae container: /models = the model folder (read-only; /data/hhy/models on .36, /scratch/hhy/models on .35), /pave = /scratch/hhy/pave. Image lmsysorg/sglang:v0.5.10rc0 (same pins as this branch). PE TP2 runs without custom all-reduce (no NVLink/P2P on these PCIe boxes). Weights are copied to /dev/shm at start.",
  "orchestrator_host": "192.168.200.1",
  "orchestrator_port": 7200,
  "orchestrator_node": "a100_80g-01",
@@ -10,10 +10,10 @@
   "h100-01": {"host": "192.168.200.2", "data_ip": "192.168.200.2", "ib_device": "mlx5_0", "agent_port": 7100}
  },
  "node_alias": {"a100_40g-01": "a100_80g-01"},
- "cpu_te_node": "h100-01",
- "cpu_worker_cuda_visible": {"h100-01": "4"},
- "te_cpus": "0-23,64-87",
- "te_cpu_threads": 48,
+ "cpu_te_node": "a100_80g-01",
+ "cpu_worker_cuda_visible": {"a100_80g-01": "7"},
+ "te_cpus": "4-31,68-95",
+ "te_cpu_threads": 56,
  "python": "python3",
  "env": {"HF_HUB_OFFLINE": "1", "NCCL_IB_DISABLE": "1", "NO_PROXY": "192.168.200.1,192.168.200.2,127.0.0.1,localhost"},
  "models": {

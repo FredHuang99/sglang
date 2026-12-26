@@ -117,10 +117,10 @@ async def run(a, cluster):
                     await be._abort_pe(w1, f"ovh-pe-{r}")
         t_closed = time.time()
         res["pe_abort_s"].append(t_closed - t_abort)
-        rest = n_out - got
         for key, inp in (("pe_reprefill_ttft_s", ids + list(out_ids)[:got]), ("pe_normal_ttft_s", ids)):
-            body = {"input_ids": inp, "stream": True, "sampling_params": {"temperature": 0.0, "max_new_tokens": max(2, rest),
-                                                                         "min_new_tokens": max(2, rest), "ignore_eos": True}}
+            # only the first token is timed; its latency does not depend on how many tokens follow
+            body = {"input_ids": inp, "stream": True, "sampling_params": {"temperature": 0.0, "max_new_tokens": 2,
+                                                                         "min_new_tokens": 2, "ignore_eos": True}}
             t0 = time.time()
             async with be.http.post(w2.url + "/generate", json=body) as resp:
                 first = None
