@@ -57,7 +57,10 @@ built so that the only difference from the simulator is where time comes from.
 1840, QW 128 / 870 tokens; input 128 (HY) / 16 (QW) random token ids; SLO = 5x idle latency; stop at
 min(all scored requests finished, last scored arrival + SLO). Request lists: `assets/requests/seed{8,3,0}`
 (seed 8 default = best of 20 seeds for HY-W21 + QW-W22, disclosed; seed 3 = best for all four pipelines).
-Run order: `assets/plans/seed8_HY_W21_QW_W22.csv` (72 runs) and `seed3_all4.csv`.
+Run order: `assets/plans/seed8_HY_W21_QW_W22.csv` (72 runs) and `seed3_all4.csv`. AWS runs (decided 12-27): only
+PAVE, Static, Helix-style and DynamoLLM-style (the strongest runtime baseline in the main-figure simulation on both
+pipelines) measure gains on real GPUs, `seed8_HY_W21_QW_W22_aws4.csv` (48 runs, about 41 h); Cornserve- and
+Splitwise-style are checked for function on the RTX 5090s (`rtx5090_*_HY_W21_all6.csv`) and stay simulated.
 Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file `video`).
 
 ## Tests without GPUs
@@ -132,6 +135,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    node: CUDA's and nvidia-smi's GPU numbers must agree (a failed card can shift CUDA's numbering) and cards of one
    model should show the same matmul rate (locked clocks show up as a lower rate).
    Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
+   Every policy on a check cluster: after `resolve apply` run `resolve menu --inputs in74 --pipeline HY_W21 --sp
+   assets/profiles/rtx5090_sp_HY_W21.json` (the plans Helix- and Cornserve-style pick from, solved on that cluster
+   with its measured 2-/4-GPU DiT+VAE timings; the other policies' predictions do not change), then
+   `plans/rtx5090_7p4_HY_W21_all6.csv` (or `8p4`): the six policies once each at 0.9x C0, about 4.3 h.
    A failed run is retried once; re-running skips finished runs. `runner fill` writes the real columns.
 
 ## What a run leaves (runs/<pipeline>-<policy>-r<rate>-s<seed>/)

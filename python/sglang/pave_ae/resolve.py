@@ -7,11 +7,14 @@ The stored allocations are solved for two 8-GPU nodes. A check on fewer GPUs nee
   apply   copies stored case files (assets/cases/<name>) instead, so every machine uses the identical solution (an
           ILP with ties may pick another, equally good layout under another scipy version).
 Both check the result with the simulator's own loader and remove the pipeline's cached menu plans (solved for the
-old layout), so Helix- and Cornserve-style refuse to run on it.
+old layout), so Helix- and Cornserve-style refuse to run on it until `menu` solves them for the case.
 
   python -m sglang.pave_ae.resolve solve --inputs in5090 --pipeline HY_W21 --node a100_80g-01=a100_80g:8 \\
       --node h100-01=h100:4 --out in84 [--export assets/cases/rtx5090_8p4]
   python -m sglang.pave_ae.resolve apply --inputs in5090 --case rtx5090_8p4 --out in84
+  python -m sglang.pave_ae.resolve menu --inputs in84 --pipeline HY_W21 --sp assets/profiles/rtx5090_sp_HY_W21.json
+menu (after solve or apply, in place) adds the plans Helix- and Cornserve-style pick from, solved on the case's nodes,
+with the n-GPU DiT+VAE templates whose timings the --sp file gives for this hardware.
 """
 from __future__ import annotations
 
@@ -115,6 +118,65 @@ def apply(inputs: Path, case: str, out: Path):
     return files, meta
 
 
+SP_TEMPLATE = "DiT_VAE_Comb_SP{}_Only"     # n-GPU DiT+VAE workers (Cornserve-style's plans use them)
+
+
+def patch_sp(inputs: Path, pipeline: str, sp: dict) -> list:
+    """Write measured n-GPU DiT+VAE timings (sp file: hardware -> width -> dit_ms, vae_ms, startup_*_ms) into the
+    inputs' profiles. Returns the widths measured on every hardware of the file."""
+    from pave_ilp.profiles import digest
+    from .profile_tool import GEN_PREFIX
+    sub, _ = case_names(pipeline)
+    path = inputs / sub / "profiles.json"
+    snap = json.loads(path.read_text("utf-8"))
+    v = snap["values"]
+    pre = GEN_PREFIX[PIPELINES[pipeline]["generator"]]
+    for hw, widths in sp["hardware"].items():
+        for w, m in widths.items():
+            v[f"{pre}_{hw}_nvlink_denoiser_duration_ms"][str(w)] = round(float(m["dit_ms"]), 3)
+            v[f"{pre}_{hw}_nvlink_decoder_duration_ms"][str(w)] = round(float(m["vae_ms"]), 3)
+            for mode in ("optimized", "non_optimized"):
+                v[f"{pre}_{hw}_nvlink_init_time_{mode}_ms"][str(w)] = round(float(m[f"startup_{mode}_ms"]), 3)
+    snap["values_sha256"] = digest(v)
+    snap["source_name"] = snap.get("source_name", "") + f"; n-GPU DiT+VAE from {sp.get('source', 'sp file')}"
+    path.write_text(json.dumps(snap, indent=1), encoding="utf-8")
+    sets = [set(int(w) for w in widths) for widths in sp["hardware"].values()]
+    return sorted(set.intersection(*sets)) if sets else []
+
+
+def build_menu(inputs: Path, pipeline: str, sp_file: Path | None = None) -> dict:
+    """Plans for Helix- and Cornserve-style on a resolved check cluster: every planning length of the pipeline's grid,
+    solved on the case's nodes with the templates the real backend runs there (plus the n-GPU DiT+VAE widths measured
+    on this hardware, from `sp_file`), written to menus/<pipeline>.json.gz."""
+    import gzip
+    from .rebase import rebase_inputs
+    meta_path = inputs / f"resolved_{pipeline}.json"
+    meta = json.loads(meta_path.read_text("utf-8"))
+    templates = list(meta["templates"])
+    if sp_file is not None:
+        widths = patch_sp(inputs, pipeline, json.loads(Path(sp_file).read_text("utf-8")))
+        templates += [SP_TEMPLATE.format(w) for w in widths if w > 1 and SP_TEMPLATE.format(w) not in templates]
+        for note in rebase_inputs(inputs, [pipeline]):           # the case's layouts get the new fingerprint
+            print("rebase:", note)
+        meta["sp_file"] = str(sp_file)
+    sub, _ = case_names(pipeline)
+    meta["menu_templates"] = templates
+    meta["profile_values_sha256"] = json.loads((inputs / sub / "profiles.json").read_text("utf-8"))["values_sha256"]
+    meta_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    from . import experiment
+    experiment._menu.cache_clear()
+    menu = experiment._menu(str(inputs.resolve()), pipeline)
+    for length in menu.grid:
+        menu.plan(length)
+    (inputs / "menus").mkdir(exist_ok=True)
+    with gzip.open(inputs / "menus" / f"{pipeline}.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump({str(k): v for k, v in sorted(menu.plans.items())}, fh)
+    experiment._menu.cache_clear()
+    load_case(str(inputs), pipeline, "hardware_matched", "interp")      # the simulator's own checks
+    used = sorted({i["template"] for p in menu.plans.values() for i in p["instances"]})
+    return {"plans": len(menu.plans), "templates": templates, "templates_used": used}
+
+
 def describe(files: dict) -> str:
     lines = []
     for rel, obj in sorted(files.items()):
@@ -148,7 +210,16 @@ def main(argv=None):
     a.add_argument("--inputs", required=True)
     a.add_argument("--case", required=True, help="a name under assets/cases or a folder")
     a.add_argument("--out", required=True)
+    m = sub.add_parser("menu", help="plans for Helix- and Cornserve-style on a resolved case (in place)")
+    m.add_argument("--inputs", required=True, help="the folder `solve` or `apply` wrote")
+    m.add_argument("--pipeline", required=True, choices=list(PIPELINES))
+    m.add_argument("--sp", help="measured n-GPU DiT+VAE timings (e.g. assets/profiles/rtx5090_sp_HY_W21.json)")
     args = ap.parse_args(argv)
+    if args.cmd == "menu":
+        res = build_menu(Path(args.inputs), args.pipeline, Path(args.sp) if args.sp else None)
+        print(f"{args.pipeline}: {res['plans']} plans on the case's nodes; templates allowed {res['templates']}, "
+              f"used {res['templates_used']}")
+        return
     if args.cmd == "solve":
         files, meta = solve(Path(args.inputs), args.pipeline, tuple(parse_node(x) for x in args.node), Path(args.out),
                             tuple(args.templates), args.time_limit)

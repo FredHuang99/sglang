@@ -1,0 +1,14 @@
+{
+ "comment": "RTX 5090 timings of the n-GPU DiT+VAE workers (DiT_VAE_Comb_SP<n>_Only) for HY_W21 (480x832, 81 frames, 50 steps), measured on .35 GPUs 4-7 with smoke.py (steps sp and spload, 2026-12-26/27). The 5090 overlay names .36 a100_80g and .35 h100; .36 was down, so its values copy .35's (same GPU model). startup_optimized = rank-0 weight broadcast (the default), startup_non_optimized = every rank reads the weights. SP2 startup_optimized is not measured yet: it takes SP4's 16.0 s until `smoke --steps spload --sp-gpus 0,1` measures it.",
+ "source": ".35 smoke sp/spload 2026-12-27",
+ "hardware": {
+  "h100": {
+   "2": {"dit_ms": 89400, "vae_ms": 3850, "startup_optimized_ms": 15988, "startup_non_optimized_ms": 36000},
+   "4": {"dit_ms": 51600, "vae_ms": 2040, "startup_optimized_ms": 15988, "startup_non_optimized_ms": 33468}
+  },
+  "a100_80g": {
+   "2": {"dit_ms": 89400, "vae_ms": 3850, "startup_optimized_ms": 15988, "startup_non_optimized_ms": 36000},
+   "4": {"dit_ms": 51600, "vae_ms": 2040, "startup_optimized_ms": 15988, "startup_non_optimized_ms": 33468}
+  }
+ }
+}

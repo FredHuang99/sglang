@@ -50,18 +50,88 @@ def menu_of(pipeline: str) -> ILPMenu:
     return _menu(inputs_dir(), pipeline)
 
 
+class CaseMenu(ILPMenu):
+    """ILPMenu for a check cluster resolved by resolve.py: the plans are solved on that cluster's nodes and with only
+    the templates the real backend runs there (`resolve menu` writes them all into menus/<pipeline>.json.gz)."""
+
+    def __init__(self, *args, nodes=(), templates=(), **kw):
+        super().__init__(*args, **kw)
+        from pave_ilp.templates import Node
+        self.nodes = tuple(Node(**n) for n in nodes)
+        self.allowed = set(templates)
+
+    def compile(self, length: int):
+        from pave_ilp.templates import compile_templates
+        legal, rejected = compile_templates(self.catalog, self.generator, self.scenario, self.input_tokens, length, self.kv,
+                                            self.nodes)
+        kept = {hw: tuple(t for t in ts if t.name in self.allowed) for hw, ts in legal.items()}
+        rejected = rejected + [{"hardware": hw, "template": t.name, "width": t.width, "reason": "not_run_by_real_backend"}
+                               for hw, ts in legal.items() for t in ts if t.name not in self.allowed]
+        return kept, rejected
+
+    def _solve(self, L: int) -> dict:
+        from pave_ilp.deployment import fill_fragments, make_deployment
+        from pave_ilp.solver import solve_counts
+        t, rej = self.compile(L)
+        p, s = solve_counts(self.nodes, t, self.tl)
+        d = make_deployment(self.catalog, self.generator, self.scenario, self.input_tokens, L, self.kv, p, s, rej,
+                            self.nodes)
+        return fill_fragments(d, t, self.catalog), t
+
+    def plan(self, length: float) -> dict:
+        L = self.nearest(length)
+        if L not in self.plans:
+            # The MILP's rounding check can reject a solution that HiGHS accepts within its own tolerance (seen at one
+            # length of the 7 + 4 case): then this length takes the plan of the nearest grid length that solves.
+            order = sorted(self.grid, key=lambda g: (abs(g - L), g))
+            errors = []
+            for g in order[:9]:
+                try:
+                    plan, t = self._solve(g)
+                except (ValueError, RuntimeError) as exc:
+                    errors.append(f"{g}: {exc!r}")
+                    continue
+                if g != L:
+                    plan = dict(plan, menu_note=f"planned at {g} tokens; {'; '.join(errors)}")
+                self.plans[L], self.templates[L] = plan, t
+                break
+            else:
+                raise RuntimeError(f"no plan near {L} tokens: {errors}")
+        return self.plans[L]
+
+    def matched(self, current: dict, length: float) -> dict:
+        from pave_ilp.flips import match_target
+        L = self.nearest(length)
+        opt = self.plan(L)
+        if L not in self.templates:
+            self.templates[L] = self.compile(L)[0]
+        return match_target(current, opt, self.templates[L], self.catalog, self.tl)
+
+
 @lru_cache(maxsize=None)
 def _menu(inputs: str, pipeline: str) -> ILPMenu:
-    """Same as pave_sim.osdi.run.ilp_menu, reading the cached plans from menus/<pipeline>.json.gz."""
+    """Same as pave_sim.osdi.run.ilp_menu, reading the cached plans from menus/<pipeline>.json.gz. Inputs resolved for
+    a check cluster (resolve.py) need `resolve menu` first: their plans must be solved on that cluster."""
     P = PIPELINES[pipeline]
     root = Path(inputs)
     snap = json.loads((root / P["ilp"] / "profiles.json").read_text("utf-8"))
     step = 32 if P["line"] == "hunyuan7b" else 16
     grid = sorted(set(range(step, P["hi"] + 1, step)) | set(exact_plan_lengths(pipeline)))
-    menu = ILPMenu(snap, P["pe_model"], P["generator"], "cluster1", P["inp"], P["lo"], P["hi"], P["kv"], grid)
+    args = (snap, P["pe_model"], P["generator"], "cluster1", P["inp"], P["lo"], P["hi"], P["kv"], grid)
+    resolved = root / f"resolved_{pipeline}.json"
+    meta = json.loads(resolved.read_text("utf-8")) if resolved.exists() else None
+    if meta is not None:
+        if not meta.get("menu_templates"):
+            raise RuntimeError(f"{root} was resolved for a check cluster: run `python -m sglang.pave_ae.resolve menu "
+                               f"--inputs {root} --pipeline {pipeline}` before Helix- or Cornserve-style")
+        menu = CaseMenu(*args, nodes=meta["nodes"], templates=meta["menu_templates"])
+    else:
+        menu = ILPMenu(*args)
     menus = root / "menus" if (root / "menus").exists() else Path(INPUTS_DIR) / "menus"
-    with gzip.open(menus / f"{pipeline}.json.gz", "rt", encoding="utf-8") as fh:
-        menu.plans = {int(k): v for k, v in json.load(fh).items()}
+    gz = menus / f"{pipeline}.json.gz"
+    if meta is None or gz.exists():
+        with gzip.open(gz, "rt", encoding="utf-8") as fh:
+            menu.plans = {int(k): v for k, v in json.load(fh).items()}
     return menu
 
 
