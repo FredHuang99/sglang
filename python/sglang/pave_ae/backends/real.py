@@ -234,11 +234,16 @@ class RealBackend(Backend):
         if raw["template"] in PE_TEMPLATES:
             m = self.models[self.P["pe_model"]]
             tp = PE_TEMPLATES[raw["template"]]
+            # Same serving settings as the PE profiles the simulator uses: CUDA graph for decode only (batch size 1),
+            # prefill not captured (no piecewise CUDA graph), one running request, stream every token. The radix
+            # cache is off so that a migrated request always pays its full re-prefill, as the simulator assumes.
             argv = [py, "-m", "sglang.launch_server", "--model-path", self.model_paths.get(self.P["pe_model"], m["path"]),
                     "--tp-size", str(tp), "--host", "0.0.0.0", "--port", str(port),
-                    "--cuda-graph-max-bs", "1", "--max-running-requests", "1", "--disable-radix-cache",
-                    "--stream-interval", "1", "--context-length", str(m.get("context_length", 4096)),
-                    "--mem-fraction-static", str(m.get("mem_fraction_static", 0.85)), "--log-level", "warning"]
+                    "--cuda-graph-max-bs", "1", "--disable-piecewise-cuda-graph", "--max-running-requests", "1",
+                    "--disable-radix-cache", "--stream-interval", "1",
+                    "--mem-fraction-static", str(m.get("mem_fraction_static", 0.9)), "--log-level", "warning"]
+            if m.get("context_length"):
+                argv += ["--context-length", str(m["context_length"])]
             return argv + [str(x) for x in m.get("extra_args", [])]
         role = TEMPLATE_ROLE.get(raw["template"])
         if role is None:
