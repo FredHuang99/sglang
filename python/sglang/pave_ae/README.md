@@ -71,7 +71,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    --node0 <A> --node1 <B>`. Expect `noise.identical`, `migrate.same_video_as_uninterrupted` and
    `pe_migrate.ok` all true. `--steps sp --node0 <A> --sp-gpus 0,1` (then `0,1,2,3`) checks an n-GPU DiT+VAE worker:
    a full request, its warm-up, a VAE job during another request's DiT on that worker (it must finish first) and
-   pause/resume on it; expect `sp ok` (every video equal to the first one).
+   pause/resume on it; expect `sp ok` (every video equal to the first one). `--steps overlap --node0 <A> --gpu0 0`
+   measures, on a one-GPU DiT+VAE worker, how much of a VAE job's time its two-stream concurrency with a DiT hides
+   (`vae_hidden`: 1 all, 0 none); the sp step reports the same number for an n-GPU worker, where the VAE takes a
+   turn between denoising steps (about 0 by design).
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`

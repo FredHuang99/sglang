@@ -11,6 +11,9 @@ migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed 
            when node1 differs: RDMA path); the video hash must equal the uninterrupted run's
 pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
            with prompt + produced tokens, asking for exactly the rest
+overlap    a one-GPU DiT+VAE worker on node0's --gpu0: DiT and VAE alone, then twice a VAE job sent at step 10 of a DiT
+           job on the same worker (their two CUDA streams run concurrently): how much of the VAE's time the concurrency
+           hides (vae_hidden 1: all; 0: the DiT got slower by as much as the VAE takes alone)
 sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>_Only, sequence parallel): a full
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
            worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import statistics
 import time
 from pathlib import Path
 
@@ -94,6 +98,87 @@ async def vae_job(be, rid, w, save=True):
     return res, be.hashes.get(rid)
 
 
+def overlap_metrics(steps, vres, vae_alone_s) -> dict:
+    """A VAE job ran while a DiT job ran on the same worker. steps: (step, worker time when the GPU finished it) of the
+    DiT. Extra DiT time = what the DiT's steps that overlapped the VAE took beyond its usual (median) step time.
+    vae_hidden = 1 - extra / (VAE time alone)."""
+    v0, v1 = vres["t_start"], vres["t_end"]
+    iv = [(steps[i - 1][1], steps[i][1]) for i in range(1, len(steps))]
+    base = [b - a for a, b in iv if b < v0 or a > v1]
+    over = [b - a for a, b in iv if not (b < v0 or a > v1)]
+    med = statistics.median(base) if base else None
+    extra = sum(x - med for x in over) if med is not None else None
+    return {"vae_alone_s": vae_alone_s, "vae_during_dit_s": v1 - v0, "dit_step_s": med, "dit_steps_overlapped": len(over),
+            "dit_extra_s": extra,
+            "vae_hidden": None if extra is None or not vae_alone_s else round(1 - extra / vae_alone_s, 3)}
+
+
+async def dit_with_vae(be, w, rid, vae_rid, after_steps, slow):
+    """Start rid's DiT on w; when it has made after_steps steps, run vae_rid's VAE (its DiT output is on w)."""
+    steps = []
+    fut = be._start_job(w, "DiT", dict(be._dit_header(rid, w, 0, "c0"), **slow),
+                        on_step=lambda h: steps.append((h["step"], h["t"])))
+    while len(steps) < after_steps and not fut.done():
+        await asyncio.sleep(0.02)
+    sent_at = len(steps)
+    vres, sha = await vae_job(be, vae_rid, w, save=False)
+    res = await fut
+    be._note_dit(rid, w, res)
+    return steps, sent_at, vres, sha, res
+
+
+async def overlap_checks(be, a, cluster, node0) -> dict:
+    """One-GPU DiT+VAE worker: how much of a VAE job's time the two-stream concurrency hides when it runs during a DiT."""
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
+    w = be._new_handle(raw_of(node0, [a.gpu0], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
+    await asyncio.gather(be._launch(te), be._launch(w))
+    import types
+    phys = [types.SimpleNamespace(uid=f"smoke-{x.id}") for x in (te, w)]
+    for p_, x in zip(phys, (te, w)):
+        be.by_physical[p_.uid] = x
+    await be._warmup(phys)
+    for p_ in phys:
+        be.by_physical.pop(p_.uid, None)
+    prompt, seed = "a small boat sails across a calm lake at sunset", 7
+    slow = {"fake_step_s": 0.05} if cluster.get("fake_speed") else {}
+    rids = ["ov1", "ov2", "ov3", "ov4"]
+    for rid in rids:
+        res = await be._job(te, "TE", be._te_header(rid, prompt, seed))
+        be._note_te(rid, te, res)
+        await be._ensure_inputs(rid, "DiT", w)
+    dit_alone, vae_alone, shas = [], [], []
+    res = await be._job(w, "DiT", dict(be._dit_header("ov1", w, 0, "a0"), **slow))
+    be._note_dit("ov1", w, res)
+    dit_alone.append(res["t_end"] - res["t_start"])
+    vres, sha = await vae_job(be, "ov1", w, save=False)
+    vae_alone.append(vres["t_end"] - vres["t_start"])
+    shas.append(sha)
+    res = await be._job(w, "DiT", dict(be._dit_header("ov2", w, 0, "a0"), **slow))
+    be._note_dit("ov2", w, res)
+    dit_alone.append(res["t_end"] - res["t_start"])
+    runs = []
+    for vae_rid, rid in (("ov2", "ov3"), ("ov3", "ov4")):
+        runs.append(await dit_with_vae(be, w, rid, vae_rid, 10, slow))
+        shas.append(runs[-1][3])
+    vres, sha = await vae_job(be, "ov4", w, save=False)
+    vae_alone.append(vres["t_end"] - vres["t_start"])
+    shas.append(sha)
+    v_alone = statistics.mean(vae_alone)
+    out = {"node": node0, "gpu": a.gpu0, "physical_gpu": be.phys_gpus(node0, [a.gpu0]), "dit_alone_s": dit_alone,
+           "vae_alone_s": vae_alone, "same_video": len(set(shas)) == 1 and shas[0] is not None, "runs": []}
+    for steps, sent_at, vres, _, res in runs:
+        m = overlap_metrics(steps, vres, v_alone)
+        m.update(vae_sent_after_dit_steps=sent_at, dit_s=res["t_end"] - res["t_start"])
+        out["runs"].append(m)
+        print("overlap run", json.dumps(m), flush=True)
+    hidden = [m["vae_hidden"] for m in out["runs"] if m["vae_hidden"] is not None]
+    out["vae_hidden_mean"] = round(statistics.mean(hidden), 3) if hidden else None
+    await asyncio.gather(*(be._retire_worker(x, evacuate=False) for x in (te, w)))
+    print("overlap", json.dumps({k: out[k] for k in ("physical_gpu", "dit_alone_s", "vae_alone_s", "vae_hidden_mean",
+                                                       "same_video")}), flush=True)
+    return out
+
+
 async def sp_checks(be, a, cluster, node0) -> dict:
     gpus = [int(x) for x in a.sp_gpus.split(",")]
     n = len(gpus)
@@ -127,27 +212,16 @@ async def sp_checks(be, a, cluster, node0) -> dict:
         await be._ensure_inputs(rid, "DiT", sp)
     res = await be._job(sp, "DiT", be._dit_header("sp2", sp, 0, "b0"))
     be._note_dit("sp2", sp, res)
-    steps = []                     # (step, worker time when the GPU finished it)
     slow = {"fake_step_s": 0.05} if cluster.get("fake_speed") else {}     # fake workers: a DiT long enough to interleave
-    fut = be._start_job(sp, "DiT", dict(be._dit_header("sp3", sp, 0, "c0"), **slow),
-                        on_step=lambda h: steps.append((h["step"], h["t"])))
-    while len(steps) < 3 and not fut.done():
-        await asyncio.sleep(0.02)
-    sent_at = len(steps)
-    vres, sha2 = await vae_job(be, "sp2", sp, save=False)
-    res3 = await fut
-    be._note_dit("sp3", sp, res3)
-    _, sha3 = await vae_job(be, "sp3", sp, save=False)
+    steps, sent_at, vres, sha2, res3 = await dit_with_vae(be, sp, "sp3", "sp2", 3, slow)
+    v3, sha3 = await vae_job(be, "sp3", sp, save=False)                  # the same VAE alone
     n_steps = int(be.video["num_inference_steps"])
-    step_s = [b[1] - a_[1] for a_, b in zip(steps, steps[1:])]
     # worker clock: the VAE's compute ended before the DiT's, i.e. it ran at a step boundary of that DiT
-    out["vae_during_dit"] = {"vae_sent_after_dit_steps": sent_at, "vae_s": vres["t_end"] - vres["t_start"],
+    out["vae_during_dit"] = {"vae_sent_after_dit_steps": sent_at, "dit_s": res3["t_end"] - res3["t_start"],
                              "dit_steps_done_when_vae_ended": sum(1 for _, t in steps if t <= vres["t_end"]),
-                             "dit_s": res3["t_end"] - res3["t_start"],
-                             "median_step_s": sorted(step_s)[len(step_s) // 2] if step_s else None,
-                             "max_step_s": max(step_s) if step_s else None,
                              "vae_before_dit_end": sent_at < n_steps and vres["t_end"] < res3["t_end"],
                              "same_video": sha2 == ref and sha3 == ref}
+    out["vae_during_dit"].update(overlap_metrics(steps, vres, v3["t_end"] - v3["t_start"]))
     print("sp vae during dit", json.dumps(out["vae_during_dit"]), flush=True)
 
     out["pause_resume"] = await full_request(be, "sp4", te, sp, sp, pause_at=10, resume_on=sp)
@@ -248,6 +322,8 @@ async def run(a, cluster):
             out["migrate"]["cross_machine"] = node0 != node1
             print("migrate", json.dumps(out["migrate"]), flush=True)
         await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, d0, d1)))
+    if "overlap" in steps:
+        out["overlap"] = await overlap_checks(be, a, cluster, node0)
     if "sp" in steps:
         out["sp"] = await sp_checks(be, a, cluster, node0)
     if "pe" in steps:

@@ -101,7 +101,8 @@ def main(argv=None):
     ap.add_argument("--te-slots", type=int, default=1, help="CPU TE slots (te_workers), alternating between the nodes")
     ap.add_argument("--gpu-map", action="append", default=[], help="node=4,5,6,7: physical GPUs for that node's logical GPUs")
     ap.add_argument("--sp-smoke", default="", help="e.g. 2,4: first run smoke.py's sp step (n-GPU DiT+VAE worker: "
-                                                   "full request, warm-up, VAE during a DiT, pause/resume) for each width")
+                                                   "full request, warm-up, VAE during a DiT, pause/resume) for each width, "
+                                                   "and once its overlap step (one-GPU worker)")
     a = ap.parse_args(argv)
     work = Path(a.workdir)
     shutil.rmtree(work, ignore_errors=True)
@@ -124,17 +125,18 @@ def main(argv=None):
     time.sleep(2)
     results = {}
     try:
-        for n in [int(x) for x in a.sp_smoke.split(",") if x]:
+        for i, n in enumerate(int(x) for x in a.sp_smoke.split(",") if x):
             t0 = time.time()
+            steps = "overlap,sp" if i == 0 else "sp"          # the one-GPU overlap measurement once
             r = subprocess.run([sys.executable, "-m", "pave_ae.smoke", "--cluster", str(work / "cluster.json"), "--pipeline",
-                                "HY_W21", "--steps", "sp", "--node0", "a100_80g-01", "--sp-gpus", ",".join(map(str, range(n))),
+                                "HY_W21", "--steps", steps, "--node0", "a100_80g-01", "--sp-gpus", ",".join(map(str, range(n))),
                                 "--out", str(work / f"smoke_sp{n}")], env=env, timeout=900, capture_output=True, text=True)
-            ok = r.returncode == 0 and "sp ok" in r.stdout
+            ok = r.returncode == 0 and "sp ok" in r.stdout and ("overlap {" in r.stdout or i > 0)
             results[f"sp_smoke_{n}"] = {"ok": ok, "error": None if ok else (r.stdout[-3000:] + r.stderr[-3000:]),
                                         "videos_wrong": [], "tokens_wrong": []}
             print(f"{'OK  ' if ok else 'FAIL'} sp smoke, {n} GPUs, {time.time() - t0:.0f}s", flush=True)
             for line in r.stdout.splitlines():
-                if line.startswith("sp "):
+                if line.startswith(("sp ", "overlap")):
                     print("     " + line[:400], flush=True)
             if not ok:
                 print(results[f"sp_smoke_{n}"]["error"], flush=True)

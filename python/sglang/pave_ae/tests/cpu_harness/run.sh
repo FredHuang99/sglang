@@ -5,8 +5,8 @@
 # The DiT's math is replaced by a cheap deterministic function (site/sitecustomize.py): this checks PAVE's worker,
 # transfer and pause/resume logic around SGLang, not the model. PE needs a GPU and is not covered here.
 # For the pipelines in SP_PIPES (default HY_W21, the one whose Cornserve-style runs use SP2/SP4 workers) also smoke.py's
-# sp step: a 2-rank DiT+VAE worker (gloo; parallel VAE decode with halo exchange), a VAE job during a DiT job, and
-# pause/resume on that worker. SP_PIPES= turns it off.
+# overlap step (one-GPU worker: VAE during a DiT on the same worker) and sp step: a 2-rank DiT+VAE worker (gloo; parallel
+# VAE decode with halo exchange), a VAE job during a DiT job, and pause/resume on that worker. SP_PIPES= turns it off.
 #   PY=/path/to/python (torch, diffusers==0.37.0, transformers==5.3.0 and this branch's diffusion deps) WORK=/tmp/pave_cpu \
 #   bash run.sh [HY_W21 QW_W22]
 set -u
@@ -39,15 +39,15 @@ for PIPE in $PIPES; do
   $PY -m sglang.pave_ae.agent --port 7102 --log-dir "$WORK/agent/b" > "$WORK/agent_b.out" 2>&1 & B=$!
   for i in $(seq 1 90); do grep -q "pave agent" "$WORK/agent_a.out" 2>/dev/null && grep -q "pave agent" "$WORK/agent_b.out" 2>/dev/null && break; sleep 1; done
   STEPS=diffusion,noise,warmup,migrate; want_sp=0; tag=""
-  case " $SP_PIPES " in *" $PIPE "*) STEPS=$STEPS,sp; want_sp=1; tag=" (with SP2)";; esac
+  case " $SP_PIPES " in *" $PIPE "*) STEPS=$STEPS,overlap,sp; want_sp=1; tag=" (with overlap, SP2)";; esac
   (cd "$SRC" && timeout 1500 $PY -m sglang.pave_ae.smoke --cluster "$WORK/cluster_cpu.json" --pipeline "$PIPE" \
       --steps $STEPS --node0 a100_80g-01 --node1 h100-01 --gpu0 0 --gpu1 1 --sp-gpus 0,1 --out "$WORK/smoke_$PIPE") \
       > "$WORK/smoke_$PIPE.log" 2>&1
   rc=$?
   kill $A $B 2>/dev/null; wait $A $B 2>/dev/null
   ok=$(grep -c '"identical": true\|"same_video_as_uninterrupted": true' "$WORK/smoke_$PIPE.log")
-  sp_ok=$(grep -c '^sp ok' "$WORK/smoke_$PIPE.log")
-  if [ $rc -eq 0 ] && [ "$ok" -ge 2 ] && [ "$sp_ok" -ge "$want_sp" ]; then echo "OK   $PIPE$tag"
+  sp_ok=$(grep -c '^sp ok' "$WORK/smoke_$PIPE.log"); ov_ok=$(grep -c '^overlap {' "$WORK/smoke_$PIPE.log")
+  if [ $rc -eq 0 ] && [ "$ok" -ge 2 ] && [ "$sp_ok" -ge "$want_sp" ] && [ "$ov_ok" -ge "$want_sp" ]; then echo "OK   $PIPE$tag"
   else echo "FAIL $PIPE (exit $rc; see $WORK/smoke_$PIPE.log and $WORK/agent/*/)"; rc_all=1; fi
 done
 exit $rc_all
