@@ -21,6 +21,8 @@ sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
            worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
            same worker, and one paused by the engine's pause message and resumed; every video must equal the first
+split      DiT on a DiT-only worker (--gpu0 of node0), VAE on a DiT+VAE worker (--gpu1 of node1), as Qwen-W22 places
+           them on A100s: the video must equal the same request run entirely on the DiT+VAE worker
 uwm        a one-GPU PE worker started normally on --gpu0, then from the Unified Weight Manager: on --gpu0 with nothing
            cached (host load into the manager's buffer), on --gpu0 again (local: mapped, nothing read) and on --gpu1
            (peer: copied from --gpu0's buffer); startup, weight-load time, path, and 64 greedy tokens equal to the first
@@ -224,6 +226,24 @@ async def spload_checks(be, a, cluster, node0) -> dict:
     await be._retire_worker(te, evacuate=False)
     print("spload ok" if out["same_video"] and out["broadcast_took_effect"] else "spload FAIL",
           json.dumps({"same_video": out["same_video"], "broadcast_took_effect": out["broadcast_took_effect"]}), flush=True)
+    return out
+
+
+async def split_checks(be, a, cluster, node0, node1) -> dict:
+    """The layout Qwen-W22 uses on A100s: DiT on a DiT-only worker (DiT_SP1_Only, --gpu0 of node0) and VAE on a DiT+VAE
+    worker (--gpu1 of node1). The video must equal the same request run entirely on the DiT+VAE worker."""
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
+    dn = be._new_handle(raw_of(node0, [a.gpu0], "DiT_SP1_Only", 1, ["DiT"]))
+    dv = be._new_handle(raw_of(node1, [a.gpu1], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
+    recs = await asyncio.gather(be._launch(te), be._launch(dn), be._launch(dv))
+    out = {"startup_s": {"te": recs[0]["startup_s"], "dit_only": recs[1]["startup_s"], "dit_vae": recs[2]["startup_s"]}}
+    out["split"] = await full_request(be, "split1", te, dn, dv)
+    out["combined"] = await full_request(be, "split2", te, dv, dv)
+    out["same_video"] = out["split"]["sha256"] == out["combined"]["sha256"] and out["split"]["sha256"] is not None
+    print("split", json.dumps({k: out["split"].get(k) for k in ("dit_s", "dit_to_vae_move_s", "vae_s", "sha256")}),
+          "combined", json.dumps({k: out["combined"].get(k) for k in ("dit_s", "vae_s", "sha256")}), flush=True)
+    print("split ok" if out["same_video"] else "split FAIL", flush=True)
+    await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, dn, dv)))
     return out
 
 
@@ -449,6 +469,8 @@ async def run(a, cluster):
         out["spload"] = await spload_checks(be, a, cluster, node0)
     if "uwm" in steps:
         out["uwm"] = await uwm_checks(be, a, cluster, node0)
+    if "split" in steps:
+        out["split"] = await split_checks(be, a, cluster, node0, node1)
     if "pe" in steps:
         w1 = be._new_handle(raw_of(node0, [a.gpu0], "PE_TP1_Only", 1, ["PE"]))
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))

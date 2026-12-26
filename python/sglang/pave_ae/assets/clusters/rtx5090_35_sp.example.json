@@ -79,10 +79,10 @@
    "height": 480,
    "width": 832,
    "num_frames": 121,
-   "num_inference_steps": 50,
+   "num_inference_steps": 30,
    "fps": 24
   },
-  "W22_comment": "RTX 5090 (32 GB): W22 at 480x832 (121 frames, 50 steps); at AWS's 704x1280 the VAE decode runs out of memory even with expandable segments and a bf16 VAE. 480x832 peaked at 20.2 GB allocated / 25.4 GB reserved (.35, 2026-12-27)"
+  "W22_comment": "RTX 5090 (32 GB): W22 at 480x832, 121 frames (5 s at 24 fps, as on AWS), 30 denoising steps. At AWS's 704x1280 the VAE decode runs out of memory even with expandable segments and a bf16 VAE (480x832x121 peaked at 20.2 GB allocated, .35, 2026-12-27). With 50 steps the DiT (79.5 s) is so much slower than Qwen-7B's PE (about 9 s for 870 tokens) that the ILP never moves a GPU; the DiT time scales with the steps, so 30 steps (about 48 s) gives Qwen-W22 its long-phase flip on the 5090s, as on AWS"
  },
  "weights_in_shm": false,
  "transport": "auto",
