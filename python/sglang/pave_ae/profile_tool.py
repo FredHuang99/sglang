@@ -170,6 +170,9 @@ def write_overlay(a, measured, src=None):
         if not (out_dir / sub).exists():
             shutil.copytree(Path(INPUTS_DIR) / sub, out_dir / sub)
     measured = json.loads(json.dumps(measured))
+    for spec in getattr(a, "copy_hardware", None) or []:  # e.g. a100_40g=h100: that node was down, same GPU model
+        dst, srchw = spec.split("=", 1)
+        measured["hardware"][dst] = dict(json.loads(json.dumps(measured["hardware"][srchw])), copied_from=srchw)
     for spec in getattr(a, "startup_from", None) or []:  # e.g. h100=a100_80g: that node was busy with other jobs
         dst, srchw = spec.split("=", 1)
         for k in ("pe_startup_ms", "dit_startup_ms"):
@@ -219,6 +222,8 @@ def main(argv=None):
     ap.add_argument("--from-measured", help="skip measuring: build the overlay from a profile_measured_*.json")
     ap.add_argument("--startup-from", action="append", default=[],
                     help="DST=SRC: use SRC's startup times for DST (DST's node was slowed by other jobs)")
+    ap.add_argument("--copy-hardware", action="append", default=[],
+                    help="DST=SRC: DST gets all of SRC's measured tables (DST's node is down; same GPU model)")
     ap.add_argument("--cpu-te-min", type=int, default=0, help="at least this many CPU TE replicas in the rebased inputs")
     ap.add_argument("--gpus", type=int, nargs=4, default=[0, 1, 2, 3], help="PE TP1, PE TP2 (two), DiT")
     ap.add_argument("--reps", type=int, default=1)

@@ -43,7 +43,7 @@
    ]
   },
   "qwen2.5-14b": {
-   "path": "/models/Qwen2.5-7B-Instruct",
+   "path": "/pave/models/Qwen2.5-7B-Instruct",
    "comment": "14B does not fit one 32 GB GPU; the 5090 check uses 7B",
    "mem_fraction_static": 0.9,
    "extra_args": [
