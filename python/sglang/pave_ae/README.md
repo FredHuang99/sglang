@@ -53,7 +53,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
 1. Environment on every node: the official SGLang image for the base commit (or the same pip env), then
    `pip install -e python --no-deps` from branch `PAVE_AE`. Check: `python -c "import sglang.pave_ae, torch;
    print(torch.cuda.get_arch_list())"`.
-2. Cluster file: copy `assets/clusters/rtx5090_2x8.example.json`, fill hosts and model paths.
+2. Cluster file: copy `assets/clusters/rtx5090_2x8.example.json`, fill hosts and model paths. The CPU TE runs on
+   `cpu_te_node` (cores `te_cpus`, `te_cpu_threads` threads); for several TE replicas list one slot per replica
+   instead: `"te_workers": [{"node": ..., "cpus": ..., "threads": ...}, ...]` (replica k uses slot k; GPU workers on
+   a node keep off the TE cores of that node).
 3. Agents: on every node `python -m sglang.pave_ae.agent --port 7100 --log-dir <big disk>/pave_ae/agent`.
    Then `python -m sglang.pave_ae.runner preflight --cluster cluster.json` (GPUs free? RDMA up? env OK?).
 4. Smoke test (orchestrator node): `python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21
@@ -63,6 +66,12 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`
    then `PAVE_AE_INPUTS=inputs_here python -m sglang.pave_ae.requests_gen --c0-from-profiles --out requests_here`.
+   The tool writes the measured tables into `inputs_here/<ilp>/profiles.json` and then re-evaluates every stored
+   layout (deployments, flip endpoints, cached menu plans) against them (`rebase.py`: same GPUs and templates, new
+   stage times and capacities, new profile fingerprint; CPU TE replicas raised only if the new TE time cannot keep up).
+   Rebuild an overlay later without measuring: `--from-measured inputs_here/profile_measured_HY_W21.json`;
+   `--startup-from h100=a100_80g` takes start-up times from the other node (e.g. one node was busy with other jobs);
+   `--cpu-te-min N` asks for N TE replicas.
 6. Simulator prediction for this cluster: `PAVE_AE_INPUTS=inputs_here PAVE_AE_REQUESTS=requests_here
    python -m sglang.pave_ae.runner matrix --backend profile --plan assets/plans/seed8_HY_W21_QW_W22.csv --out sim_here`.
 7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here [--status-repo <git dir>]`.

@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from . import INPUTS_DIR
-from .backends.real import RealBackend, input_ids
+from .backends.real import RealBackend, input_ids, te_slots
 from .clock import RealClock
 from .smoke import raw_of
 
@@ -60,6 +60,8 @@ async def measure_pe(be: RealBackend, w, inp: int, out: int) -> tuple[float, flo
 async def profile_pe(be, node, gpus, width, points, reps, hw):
     w = be._new_handle(raw_of(node, gpus, f"PE_TP{width}_Only", width, ["PE"]))
     rec = await be._launch(w)
+    for inp in sorted({i for i, _ in points}):          # warm-up: the first request of each prefill size is slower
+        await measure_pe(be, w, inp, 8)
     res = {}
     for inp, out in points:
         r = [await measure_pe(be, w, inp, out) for _ in range(reps)]
@@ -142,7 +144,7 @@ async def profile(a, cluster):
     points = [(int(i), int(o)) for i, outs in grid.items() for o in outs]
     if a.quick:
         points = [p for p in points if p[0] <= 512]
-    te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
     await be._launch(te)
     te_lock = asyncio.Lock()
 
@@ -159,12 +161,20 @@ async def profile(a, cluster):
     return {"pipeline": a.pipeline, "hardware": dict(results), "minutes": (time.time() - t0) / 60, "reps": a.reps}, src
 
 
-def write_overlay(a, measured, src):
+def write_overlay(a, measured, src=None):
+    """Measured tables -> <out>/<ilp>/profiles.json, then every stored layout re-evaluated against it (rebase.py)."""
     P = PIPELINES[a.pipeline]
     out_dir = Path(a.out)
-    for sub in ("hunyuan_ilp", "qwen_ilp16"):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("hunyuan_ilp", "qwen_ilp16", "menus"):
         if not (out_dir / sub).exists():
             shutil.copytree(Path(INPUTS_DIR) / sub, out_dir / sub)
+    measured = json.loads(json.dumps(measured))
+    for spec in getattr(a, "startup_from", None) or []:  # e.g. h100=a100_80g: that node was busy with other jobs
+        dst, srchw = spec.split("=", 1)
+        for k in ("pe_startup_ms", "dit_startup_ms"):
+            measured["hardware"][dst][k] = measured["hardware"][srchw][k]
+        measured.setdefault("startup_from", {})[dst] = srchw
     path = out_dir / P["ilp"] / "profiles.json"
     snap = json.loads(path.read_text())
     v = snap["values"]
@@ -191,6 +201,10 @@ def write_overlay(a, measured, src):
     path.write_text(json.dumps(snap, indent=1))
     (out_dir / f"profile_measured_{a.pipeline}.json").write_text(json.dumps(measured, indent=1))
     print("profile overlay ->", path)
+    from .rebase import rebase_inputs
+    same_dir = [p for p, q in PIPELINES.items() if q["ilp"] == P["ilp"]]
+    for note in rebase_inputs(out_dir, same_dir, getattr(a, "cpu_te_min", 0)):
+        print("rebase:", note)
     for hw, m in measured["hardware"].items():
         print(f"{hw}: TE {m['te_ms']:.0f} ms, DiT {m['dit_ms'] / 1000:.1f} s, VAE {m['vae_ms'] / 1000:.2f} s, "
               f"DiT with concurrent VAE +{100 * m['dit_slowdown_with_vae']:.1f}% ({m['vae_during_dit']} decodes)")
@@ -198,14 +212,23 @@ def write_overlay(a, measured, src):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cluster", required=True)
+    ap.add_argument("--cluster")
     ap.add_argument("--pipeline", required=True, choices=list(PIPELINES))
     ap.add_argument("--out", required=True)
-    ap.add_argument("--hardware", action="append", required=True, help="hardware_name=node (repeat)")
+    ap.add_argument("--hardware", action="append", default=[], help="hardware_name=node (repeat)")
+    ap.add_argument("--from-measured", help="skip measuring: build the overlay from a profile_measured_*.json")
+    ap.add_argument("--startup-from", action="append", default=[],
+                    help="DST=SRC: use SRC's startup times for DST (DST's node was slowed by other jobs)")
+    ap.add_argument("--cpu-te-min", type=int, default=0, help="at least this many CPU TE replicas in the rebased inputs")
     ap.add_argument("--gpus", type=int, nargs=4, default=[0, 1, 2, 3], help="PE TP1, PE TP2 (two), DiT")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--quick", action="store_true", help="PE grid inputs <= 512 only")
     a = ap.parse_args(argv)
+    if a.from_measured:
+        write_overlay(a, json.loads(Path(a.from_measured).read_text()))
+        return
+    if not a.cluster or not a.hardware:
+        ap.error("--cluster and --hardware are required unless --from-measured is given")
     a.hardware = [tuple(x.split("=", 1)) for x in a.hardware]
     cluster = json.loads(Path(a.cluster).read_text())
     loop = asyncio.new_event_loop()

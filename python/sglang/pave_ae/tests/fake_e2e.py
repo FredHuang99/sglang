@@ -12,6 +12,8 @@ Checks for every finished request:
 plus no worker errors, and the run's SLO attainment next to the simulator's (close, not equal: wall-clock jitter).
 
 PYTHONPATH=<dir with a pave_ae link> python -m pave_ae.tests.fake_e2e --cases HY_W21:pave:1.2 --speed 20
+Several CPU TE replicas: rebase a copy of the inputs with --cpu-te-min N, point PAVE_AE_INPUTS at it and pass
+--te-slots N (the slots alternate between the two nodes; the check reports how many TE workers served jobs).
 """
 from __future__ import annotations
 
@@ -69,10 +71,12 @@ def cluster_for(speed: float, shim: str, workdir: Path) -> dict:
 def check_run(run_dir: Path, pipeline: str, rate: float, seed: int, prompt_seed: int) -> dict:
     req = load_requests(pipeline, rate, seed)
     rows = {r[0]: r for r in req.plan.rows}
-    videos, tokens, kinds = {}, {}, {}
+    videos, tokens, kinds, te_workers = {}, {}, {}, {}
     for line in open(run_dir / "backend" / "jobs.jsonl"):
         rec = json.loads(line)
         kinds[rec["kind"]] = kinds.get(rec["kind"], 0) + 1
+        if rec["kind"] == "job" and rec.get("stage") == "TE":
+            te_workers[rec["worker"]] = te_workers.get(rec["worker"], 0) + 1
         if rec["kind"] == "video" and isinstance(rec["request"], int):
             videos[rec["request"]] = rec["sha256"]
         elif rec["kind"] == "pe_tokens":
@@ -85,7 +89,7 @@ def check_run(run_dir: Path, pipeline: str, rate: float, seed: int, prompt_seed:
     return {"videos_checked": len(videos), "videos_wrong": bad_v[:10], "tokens_checked": len(tokens), "tokens_wrong": bad_t[:10],
             "attain": summ.get("attain_main"), "sim_attain": (summ.get("sim") or {}).get("attain_main"),
             "flips": summ.get("flips"), "stop": summ.get("stop_reason"), "error": man.get("error"),
-            "counts": bm.get("counts"), "moves": bm.get("moves"), "log_kinds": kinds, "late_ms_max": (man.get("loop_stats") or {}).get("late_ns_max", 0) / 1e6}
+            "counts": bm.get("counts"), "moves": bm.get("moves"), "log_kinds": kinds, "te_jobs_by_worker": te_workers, "late_ms_max": (man.get("loop_stats") or {}).get("late_ns_max", 0) / 1e6}
 
 
 def main(argv=None):
@@ -94,12 +98,17 @@ def main(argv=None):
     ap.add_argument("--speed", type=float, default=20.0)
     ap.add_argument("--seed", type=int, default=8)
     ap.add_argument("--workdir", default="/tmp/pave_fake")
+    ap.add_argument("--te-slots", type=int, default=1, help="CPU TE slots (te_workers), alternating between the nodes")
     a = ap.parse_args(argv)
     work = Path(a.workdir)
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     shim = os.environ.get("PYTHONPATH", "").split(":")[0] or str(Path(PACKAGE_DIR).parent)
     cluster = cluster_for(a.speed, shim, work)
+    if a.te_slots > 1:
+        names = list(cluster["nodes"])
+        cluster.pop("cpu_te_node")
+        cluster["te_workers"] = [{"node": names[(i + 1) % len(names)], "cpus": None, "threads": 1} for i in range(a.te_slots)]
     (work / "cluster.json").write_text(json.dumps(cluster, indent=1))
     env = dict(os.environ, PYTHONPATH=shim)
     agents = [subprocess.Popen([sys.executable, "-m", "pave_ae.agent", "--port", str(n["agent_port"]),
@@ -123,7 +132,7 @@ def main(argv=None):
             print(f"{'OK  ' if ok else 'FAIL'} {case}: videos {res['videos_checked']} wrong {len(res['videos_wrong'])}, "
                   f"tokens {res['tokens_checked']} wrong {len(res['tokens_wrong'])}, attain {res['attain']} (sim {res['sim_attain']}), "
                   f"flips {res['flips']}, stop {res['stop']}, wall {res['wall_s']:.0f}s", flush=True)
-            print("     counts", res["counts"], "moves", res["moves"], flush=True)
+            print("     counts", res["counts"], "moves", res["moves"], "TE jobs by worker", res["te_jobs_by_worker"], flush=True)
             if res["error"]:
                 print("     error:", res["error"][-1500:], flush=True)
     finally:

@@ -4,7 +4,7 @@ Placement -> worker process (started through the node agent, bound to its GPU's 
   PE_TP1_Only / PE_TP2_Only      SGLang server (cuda graphs for batch size 1, one running request, no prefix cache)
   DiT_VAE_Comb_SP1_Only          diffusion worker, role dit_vae (DiT and VAE lanes on one GPU)
   DiT_SP1_Only                   diffusion worker, role denoiser
-  TE_CPU                         diffusion worker, role encoder, on dedicated cores of cluster["cpu_te_node"]
+  TE_CPU                         diffusion worker, role encoder, on dedicated cores (te_slots: cpu-te-001 -> the first slot)
 
 Control plane (this process): small JSON messages. Data plane (workers/dataplane.py): every worker has a pinned
 shared-memory pool; the backend tracks where each request's tensors are and moves them worker -> worker
@@ -44,6 +44,14 @@ TEMPLATE_ROLE = {"DiT_VAE_Comb_SP1_Only": "dit_vae", "DiT_SP1_Only": "denoiser",
 PE_TEMPLATES = {"PE_TP1_Only": 1, "PE_TP2_Only": 2}
 GENERATOR_KEY = {"wan2.1-t2v-1.3b": "W21", "wan2.2-ti2v-5b": "W22"}
 _ids = itertools.count()
+
+
+def te_slots(cfg: dict) -> list[dict]:
+    """Where CPU TE replicas run, one slot per replica (cpu-te-001 -> slot 0, ...): cluster["te_workers"] =
+    [{"node", "cpus", "threads"}, ...], or the single slot cpu_te_node / te_cpus / te_cpu_threads."""
+    if cfg.get("te_workers"):
+        return [dict(s) for s in cfg["te_workers"]]
+    return [{"node": cfg["cpu_te_node"], "cpus": cfg.get("te_cpus"), "threads": cfg.get("te_cpu_threads")}]
 
 
 def input_ids(seed: int, request_id, n: int) -> list[int]:
@@ -159,8 +167,20 @@ class RealBackend(Backend):
     def node_of(self, raw) -> str:
         node = raw["node"]
         if node == "CPU":
-            return self.cfg["cpu_te_node"]
+            return self.te_slot(raw)["node"]
         return self.cfg.get("node_alias", {}).get(node, node)
+
+    def te_slot(self, raw) -> dict:
+        """The TE slot of a TE_CPU placement: engine replicas by number; tools (smoke, profile) name the node."""
+        slots = te_slots(self.cfg)
+        if raw["node"] != "CPU":
+            node = self.cfg.get("node_alias", {}).get(raw["node"], raw["node"])
+            return next((sl for sl in slots if sl["node"] == node), {"node": node, "cpus": None, "threads": None})
+        k = int(raw["id"].rsplit("-", 1)[-1]) - 1
+        if not 0 <= k < len(slots):
+            raise RuntimeError(f"{raw['id']}: this run has more CPU TE replicas than the cluster file has TE slots "
+                               f"({len(slots)}); add one entry per replica to te_workers")
+        return slots[k]
 
     def ncfg(self, node) -> dict:
         return self.cfg["nodes"][node]
@@ -259,8 +279,8 @@ class RealBackend(Backend):
             argv += ["--ib-device", n["ib_device"]]
         if self.cfg.get("diffusion_device") and role != "encoder":   # "cpu": CPU-only tests of the real worker code
             argv += ["--device", self.cfg["diffusion_device"]]
-        if role == "encoder" and self.cfg.get("te_cpu_threads"):
-            argv += ["--cpu-threads", str(self.cfg["te_cpu_threads"])]
+        if role == "encoder" and self.te_slot(w.raw).get("threads"):
+            argv += ["--cpu-threads", str(self.te_slot(w.raw)["threads"])]
         if m.get("server_args"):
             argv += ["--server-args-json", json.dumps(m["server_args"])]
         if self.cfg.get("fake_speed") and not self.cfg.get("real_diffusion"):   # real_diffusion: fake PE only (CPU tests)
@@ -284,10 +304,10 @@ class RealBackend(Backend):
         port = (await ag.call("free_port"))["port"]
         w.port = port
         argv = self._command(w, port)
-        cpus = self.cfg.get("te_cpus") if w.kind == "encoder" else None
+        cpus = self.te_slot(w.raw).get("cpus") if w.kind == "encoder" else None
         excl = []
-        if w.kind != "encoder" and w.node == self.cfg.get("cpu_te_node") and self.cfg.get("te_cpus"):
-            excl.append(self.cfg["te_cpus"])                 # TE cores are its own
+        if w.kind != "encoder":                              # TE cores are the TE's own
+            excl += [sl["cpus"] for sl in te_slots(self.cfg) if sl.get("cpus") and sl["node"] == w.node]
         if w.node == self.cfg.get("orchestrator_node") and self.cfg.get("orchestrator_cpus"):
             excl.append(self.cfg["orchestrator_cpus"])       # so are the orchestrator's
         exclude = ",".join(excl) or None

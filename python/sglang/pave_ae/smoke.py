@@ -21,7 +21,7 @@ import json
 import time
 from pathlib import Path
 
-from .backends.real import RealBackend, input_ids
+from .backends.real import RealBackend, input_ids, te_slots
 from .clock import RealClock
 
 
@@ -96,7 +96,7 @@ async def run(a, cluster):
         out["agents"] = res
         print("agents", json.dumps(res, indent=1), flush=True)
     if any(s in steps for s in ("diffusion", "noise", "warmup", "migrate")):
-        te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
+        te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
         d0 = be._new_handle(raw_of(node0, [a.gpu0], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
         d1 = be._new_handle(raw_of(node1, [a.gpu1], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
         recs = await asyncio.gather(be._launch(te), be._launch(d0), be._launch(d1))

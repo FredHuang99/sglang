@@ -22,7 +22,7 @@ import statistics
 import time
 from pathlib import Path
 
-from .backends.real import RealBackend, input_ids
+from .backends.real import RealBackend, input_ids, te_slots
 from .clock import RealClock
 from .smoke import raw_of
 
@@ -42,7 +42,7 @@ async def run(a, cluster):
     be.wall_t0 = time.time()
     g = a.gpus
     node0, node1 = a.node0, a.node1 or a.node0
-    te = be._new_handle(raw_of(cluster["cpu_te_node"], [], "TE_CPU", 0, ["TE"]))
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
     d0 = be._new_handle(raw_of(node0, [g[0]], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
     d1 = be._new_handle(raw_of(node0, [g[1]], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
     d2 = be._new_handle(raw_of(node1, [g[2]], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
