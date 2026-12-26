@@ -18,9 +18,9 @@ built so that the only difference from the simulator is where time comes from.
   RTX 5090 and made the VAE 2.5x slower). A DiT_VAE_Comb_SP2/SP4 placement (Cornserve-style on HY-W21 creates them at
   flips) is one worker over its 2 / 4 GPUs: one process per GPU, SGLang's sequence parallelism (Ulysses attention,
   parallel VAE decode); rank 0 takes the jobs and tells the other ranks what to run, in the same order on every rank.
-  `dit_weight_load` in the cluster file: `"rank0-broadcast"` makes rank 0 of such a worker read the DiT and VAE
-  weights and broadcast them to the other ranks (the startup the simulator assumes for every policy); `"default"`
-  (the default) has every rank read them.
+  Rank 0 of such a worker reads the DiT and VAE weights and broadcasts them to the other ranks (the startup the
+  simulator assumes for every policy; RTX 5090, 4 GPUs: 16.0 s instead of 33.5 s, same video); `"dit_weight_load":
+  "default"` in the cluster file has every rank read them instead.
   During a run, a worker that exits or a job without progress for `stall_timeout_s` (900 s) fails the run (the
   matrix retries it). Before time zero (start-up warm-up) a worker that exits fails the start-up too, and a message
   to a worker that is gone fails what waits on it at once.
@@ -36,6 +36,14 @@ built so that the only difference from the simulator is where time comes from.
   free when its compute ends; data on a worker about to be converted is moved off first. Negative-prompt embeddings
   are cached per DiT worker and the initial noise is regenerated from the seed, so TE sends only the prompt
   embeddings; DiT -> VAE on one GPU stays on the GPU.
+- `uwm.py`, `uwm_loader.py` — Unified Weight Manager (cluster `"uwm": {"port": 7150, "prefetch": true}`; off by
+  default): one process per node keeps PE weight layouts (SGLang's parameters for one model, TP size and rank) in GPU
+  memory across PE workers. A PE server started with `--load-format pave_uwm` builds its model with the parameters on
+  the meta device and binds them to the layout on its GPU through CUDA IPC (local: nothing is read); a layout on
+  another GPU of the node is copied GPU to GPU first (peer); otherwise the worker reads the model files into the
+  manager's buffer (host), which then stays on that GPU after the worker exits, also while the GPU serves DiT again.
+  After a one-GPU PE comes up its layout is copied onto the node's one-GPU DiT GPUs (prefetch), the GPUs that flips
+  convert to one-GPU PE workers. DiT weights are not cached on GPUs.
 - `agent.py` — one per node: starts/stops workers (a converted GPU's new worker starts after the old one exited,
   2 s grace then SIGKILL, leftover shared memory removed), binds each worker to its GPU's NUMA node (the CPU TE and
   the orchestrator get dedicated cores), keeps model files in `/dev/shm`, `preflight` checks (including other users'
@@ -63,6 +71,9 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
   tiny random-weight Wan2.1 / Wan2.2-TI2V models, two local agents as two machines, smoke.py's diffusion, noise,
   warm-up and pause/resume steps for both pipelines, and for HY-W21 the sp step on a 2-rank worker (gloo). Run it
   after changing worker or data-plane code.
+- `tests/test_uwm.py`: the Unified Weight Manager with fake GPUs in shared memory: worker processes build a model
+  with its parameters on the meta device and bind them to the manager's buffer (host load + commit, local, peer copy,
+  prefetch, release, drop); every output must equal a normal load.
 - `tests/test_sp_group.py`: the n-GPU worker's rank-0 -> rank channel over gloo (any dtype, nested lists, dropped
   jobs, cross-rank checks). `tests/fake_e2e.py --sp-smoke 2,4 --cases`: smoke.py's sp step with fake 2- and 4-rank
   workers (every job's result compared across ranks).
@@ -89,6 +100,8 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    once per weight-load mode (startup, load time, the mode in effect on each rank, one full request each; expect
    `spload ok`: same video, broadcast in effect on every rank). `--steps warmup --warmup-gpus 2,3 --warmup-modes
    serial,parallel` times the start-up warm-up on 4 DiT+VAE workers both ways (after one untimed round).
+   `--steps uwm --node0 <A> --gpu0 0 --gpu1 1` starts a one-GPU PE worker normally, then through the Unified Weight
+   Manager three times (host, local, peer); expect `uwm ok` (64 greedy tokens equal in all four starts).
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`

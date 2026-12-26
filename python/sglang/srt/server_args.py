@@ -91,6 +91,7 @@ LOAD_FORMAT_CHOICES = [
     "remote_instance",
     "fastsafetensors",
     "private",
+    "pave_uwm",
 ]
 
 QUANTIZATION_CHOICES = [

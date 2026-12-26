@@ -31,6 +31,7 @@ class LoadFormat(str, enum.Enum):
     LOCAL_CACHED = "local_cached"
     FASTSAFETENSORS = "fastsafetensors"
     PRIVATE = "private"
+    PAVE_UWM = "pave_uwm"  # PAVE's Unified Weight Manager (sglang.pave_ae.uwm)
 
 
 @dataclass

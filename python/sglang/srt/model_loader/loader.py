@@ -2873,6 +2873,11 @@ def get_model_loader(
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)
 
+    if load_config.load_format == LoadFormat.PAVE_UWM:
+        from sglang.pave_ae.uwm_loader import UWMModelLoader
+
+        return UWMModelLoader(load_config)
+
     if model_config and (
         (hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant)
         or model_config.quantization

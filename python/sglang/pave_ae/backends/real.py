@@ -263,6 +263,85 @@ class RealBackend(Backend):
             self._log(kind="weights_staged", model=name, path=self.model_paths[name], copied=[r["copied"] for r in reps],
                       seconds=[r["seconds"] for r in reps], bytes=reps[0]["bytes"])
 
+    # ------------------------------------------------------------------ Unified Weight Manager (uwm.py)
+    def _uwm_cfg(self) -> dict:
+        u = self.cfg.get("uwm")
+        return u if isinstance(u, dict) else {}
+
+    def _uwm_port(self) -> int:
+        return int(self._uwm_cfg().get("port", 7150))
+
+    async def _uwm_call(self, node: str, op: str, timeout_s: float = 600.0, quiet: bool = False, **kw):
+        from ..uwm import UwmClient
+        addr = f"tcp://{self.ncfg(node)['host']}:{self._uwm_port()}"
+        try:
+            return await asyncio.to_thread(UwmClient(addr, timeout_s).call, op, **kw)
+        except Exception:
+            if quiet:
+                return None
+            raise
+
+    async def _uwm_start(self):
+        """One manager per node (cluster "uwm": {"port": 7150, "prefetch": true}), kept across runs. It sees the node's
+        GPUs of this run (gpu_map) and holds PE weight layouts in their memory (uwm.py)."""
+        if not self.cfg.get("uwm"):
+            return
+        import types
+        sh = RealBackend.shared.setdefault("uwm", {})
+        py = self.cfg.get("python", "python3")
+        mod = self.cfg.get("module_prefix", "sglang.pave_ae")
+        for node in self.cfg["nodes"]:
+            if await self._uwm_call(node, "ping", timeout_s=5, quiet=True) is not None:
+                sh.setdefault(node, {"id": None})
+                continue
+            env = dict(self.cfg.get("env", {}))
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"     # its buffers are shared by CUDA IPC
+            gmap = self.ncfg(node).get("gpu_map")
+            if gmap:
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gmap)
+            wid = f"{node}.uwm.{int(time.time() * 1000) % 10**8}"
+            await self.agent(node).call("spawn", id=wid, argv=[py, "-m", f"{mod}.uwm", "--port", str(self._uwm_port())],
+                                        gpus=[], env=env, log=f"{wid}.log")
+            t0 = time.time()
+            while await self._uwm_call(node, "ping", timeout_s=5, quiet=True) is None:
+                info = (await self.agent(node).call("status"))["procs"].get(wid)
+                if info is not None and not info["alive"]:
+                    raise await self._dead_error(types.SimpleNamespace(node=node, id=wid), info, "UWM")
+                if time.time() - t0 > 300:
+                    raise TimeoutError(f"UWM on {node} did not answer within 300 s")
+                await asyncio.sleep(1.0)
+            sh[node] = {"id": wid}
+            self._log(kind="uwm_started", node=node, id=wid, seconds=time.time() - t0)
+
+    async def _uwm_stop(self):
+        """Stop the managers this process started (and ask one it found running to exit)."""
+        for node, info in list(RealBackend.shared.get("uwm", {}).items()):
+            try:
+                if info.get("id"):
+                    await self.agent(node).call("kill", id=info["id"], grace=5.0, timeout=120)
+                else:
+                    await self._uwm_call(node, "shutdown", timeout_s=30, quiet=True)
+            except Exception as exc:
+                self._log(kind="uwm_stop_failed", node=node, error=repr(exc))
+            RealBackend.shared["uwm"].pop(node, None)
+
+    async def _uwm_prefetch(self, pe: WorkerHandle):
+        """After a one-GPU PE is up: copy its layout onto the node's one-GPU DiT GPUs (the ones a flip converts to PE
+        workers of that size), so that their PE worker maps it. Not timed; a GPU without room is skipped."""
+        try:
+            targets = sorted({self.phys_gpus(x.node, x.raw["gpu_ids"])[0] for x in set(self.by_physical.values())
+                              if x.alive and x.node == pe.node and x.kind in ("dit_vae", "denoiser")
+                              and len(x.raw["gpu_ids"]) == 1})
+            if not targets:
+                return
+            m = self.models[self.P["pe_model"]]
+            t0 = time.time()
+            rep = await self._uwm_call(pe.node, "prefetch", model=self.model_paths.get(self.P["pe_model"], m["path"]),
+                                       tp=1, targets=targets)
+            self._log(kind="uwm_prefetch", node=pe.node, after=pe.id, seconds=time.time() - t0, done=rep["done"])
+        except Exception as exc:
+            self._log(kind="uwm_prefetch_failed", node=pe.node, error=repr(exc))
+
     # ------------------------------------------------------------------ worker launch / retire
     def _fake(self, seconds: float) -> float | None:
         """Fake-worker test: stage time in wall seconds at the scaled clock's speed (None on real workers)."""
@@ -286,7 +365,10 @@ class RealBackend(Backend):
                     "--tp-size", str(tp), "--host", "0.0.0.0", "--port", str(port),
                     "--cuda-graph-max-bs", "1", "--disable-piecewise-cuda-graph", "--max-running-requests", "1",
                     "--disable-radix-cache", "--stream-interval", "1",
-                    "--mem-fraction-static", str(m.get("mem_fraction_static", 0.9)), "--log-level", "warning"]
+                    "--mem-fraction-static", str(m.get("mem_fraction_static", 0.9)),
+                    "--log-level", self.cfg.get("pe_log_level", "warning")]
+            if self.cfg.get("uwm"):          # weights through the node's Unified Weight Manager (uwm.py)
+                argv += ["--load-format", "pave_uwm"]
             if m.get("context_length"):
                 argv += ["--context-length", str(m["context_length"])]
             return argv + [str(x) for x in m.get("extra_args", [])]
@@ -309,10 +391,12 @@ class RealBackend(Backend):
             argv += ["--device", self.cfg["diffusion_device"]]
         if width > 1:
             argv += ["--sp", str(width)]
-            # "rank0-broadcast": one GPU of the worker reads the DiT and VAE weights and broadcasts them to the others
-            # (the startup the simulator assumes for every policy); "default": every GPU reads them itself
-            if self.cfg.get("dit_weight_load", "default") != "default":
-                argv += ["--weight-load-mode", self.cfg["dit_weight_load"]]
+            # "rank0-broadcast" (default): one GPU of the worker reads the DiT and VAE weights and broadcasts them to the
+            # others, the startup the simulator assumes for every policy (RTX 5090, 4 GPUs: 16.0 s instead of 33.5 s,
+            # same video); "default": every GPU reads them itself
+            mode = self.cfg.get("dit_weight_load", "rank0-broadcast")
+            if mode != "default":
+                argv += ["--weight-load-mode", mode]
         if role == "encoder" and self.te_slot(w.raw).get("threads"):
             argv += ["--cpu-threads", str(self.te_slot(w.raw)["threads"])]
         if m.get("server_args"):
@@ -353,6 +437,8 @@ class RealBackend(Backend):
             vis = (self.cfg.get("cpu_worker_cuda_visible") or {}).get(w.node)
             if vis is not None:
                 env["CUDA_VISIBLE_DEVICES"] = str(vis)
+        if w.kind == "pe" and self.cfg.get("uwm"):
+            env["PAVE_UWM_ADDR"] = f"tcp://127.0.0.1:{self._uwm_port()}"
         rep = await ag.call("spawn", id=w.id, argv=argv, gpus=self.phys_gpus(w.node, w.raw["gpu_ids"]), env=env,
                             log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)
         w.spawn_reply = rep
@@ -360,6 +446,8 @@ class RealBackend(Backend):
             w.url = f"http://{self.ncfg(w.node).get('data_ip', self.ncfg(w.node)['host'])}:{port}"
             await self._wait_http(w)
             w.ready_info = {"t": time.time()}
+            if self._uwm_cfg().get("prefetch", True) and self.cfg.get("uwm") and PE_TEMPLATES[w.raw["template"]] == 1:
+                asyncio.ensure_future(self._uwm_prefetch(w))
         else:
             w.ready_info = await self._wait_ready(w)
             w.data = w.ready_info["data"]
@@ -445,6 +533,7 @@ class RealBackend(Backend):
     async def start(self, physicals) -> None:
         await self._infra()
         await self.stage_weights()
+        await self._uwm_start()
         want = {self.key_of(p.raw): p for p in physicals}
         stale = [w for k, w in RealBackend.pool.items() if k not in want]
         await asyncio.gather(*(self._retire_worker(w, evacuate=False) for w in stale))

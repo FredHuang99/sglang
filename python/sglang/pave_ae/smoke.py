@@ -21,6 +21,9 @@ sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
            worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
            same worker, and one paused by the engine's pause message and resumed; every video must equal the first
+uwm        a one-GPU PE worker started normally on --gpu0, then from the Unified Weight Manager: on --gpu0 with nothing
+           cached (host load into the manager's buffer), on --gpu0 again (local: mapped, nothing read) and on --gpu1
+           (peer: copied from --gpu0's buffer); startup, weight-load time, path, and 64 greedy tokens equal to the first
 spload     the same n-GPU worker started once per --load-modes (default: every GPU reads the weights; rank0-broadcast:
            one GPU reads them and broadcasts them to the others): startup and load time, the mode in effect on each
            rank (from the worker log), and one full request each; the videos must be the same
@@ -223,6 +226,63 @@ async def spload_checks(be, a, cluster, node0) -> dict:
     return out
 
 
+async def pe_tokens(be, w, ids, n, rid) -> list:
+    """n greedy tokens from PE worker w for the prompt token ids."""
+    body = {"input_ids": ids, "rid": rid, "stream": True,
+            "sampling_params": {"temperature": 0.0, "max_new_tokens": n, "min_new_tokens": n, "ignore_eos": True}}
+    out, got = [], 0
+    async with be.http.post(w.url + "/generate", json=body) as resp:
+        async for line in resp.content:
+            line = line.strip()
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            ch = json.loads(line[5:])
+            ids_ = list(ch.get("output_ids") or [])
+            c = int(ch.get("meta_info", {}).get("completion_tokens", got + len(ids_)))
+            out = ids_ if len(ids_) >= c else out + ids_      # cumulative (SGLang's default) or incremental chunks
+            got = c
+    return out[:n]
+
+
+async def uwm_checks(be, a, cluster, node0) -> dict:
+    """One-GPU PE worker started from the Unified Weight Manager (uwm.py): a normal start on --gpu0 (reference), then
+    with the UWM on --gpu0 (nothing cached: host load into the UWM's buffer), again on --gpu0 (local: mapped, nothing
+    loaded) and on --gpu1 (peer: the UWM copies --gpu0's buffer first). Startup, SGLang's weight-load time, the path
+    taken, and 64 greedy tokens, which must equal the reference."""
+    be.cfg["pe_log_level"] = "info"           # SGLang's "Load weight end. elapsed=..." line
+    uwm_cfg = dict(cluster.get("uwm") or {}, prefetch=False)
+    ids = input_ids(0, 1, be.P["inp"])
+    out = {"node": node0, "starts": []}
+    ref = None
+    for mode, want, g in (("default", None, a.gpu0), ("uwm", "host", a.gpu0), ("uwm", "local", a.gpu0),
+                          ("uwm", "peer", a.gpu1)):
+        be.cfg["uwm"] = uwm_cfg if mode == "uwm" else None
+        if mode == "uwm":
+            await be._uwm_start()
+        w = be._new_handle(raw_of(node0, [g], "PE_TP1_Only", 1, ["PE"]))
+        rec = await be._launch(w)
+        toks = await pe_tokens(be, w, ids, 64, f"uwm-check-{len(out['starts'])}")
+        log = (await be.agent(w.node).call("tail", id=w.id, bytes=4_000_000))["text"]
+        um = re.search(r"PAVE UWM: path=(\S+) .*?load_s=([\d.]+) total_s=([\d.]+)", log)
+        lw = re.search(r"Load weight end\. elapsed=([\d.]+) s", log)
+        ref = toks if ref is None else ref
+        r = {"mode": mode, "want": want, "physical_gpu": be.phys_gpus(node0, [g])[0], "startup_s": rec["startup_s"],
+             "weight_load_s": float(lw.group(1)) if lw else None, "uwm_path": um.group(1) if um else None,
+             "uwm_read_s": float(um.group(2)) if um else None, "tokens": len(toks), "tokens_equal": toks == ref}
+        out["starts"].append(r)
+        print("uwm", json.dumps(r), flush=True)
+        await be._retire_worker(w, evacuate=False)
+    out["status"] = (await be._uwm_call(node0, "status"))["entries"]
+    print("uwm layouts", json.dumps([{k: e[k] for k in ("phys", "tp", "rank", "bytes", "valid")} for e in out["status"]]),
+          flush=True)
+    await be._uwm_stop()
+    be.cfg["uwm"] = None
+    out["ok"] = (all(r["tokens_equal"] and r["tokens"] == 64 for r in out["starts"])
+                 and [r["uwm_path"] for r in out["starts"]] == [None, "host", "local", "peer"])
+    print("uwm ok" if out["ok"] else "uwm FAIL", flush=True)
+    return out
+
+
 async def sp_checks(be, a, cluster, node0) -> dict:
     gpus = [int(x) for x in a.sp_gpus.split(",")]
     n = len(gpus)
@@ -386,6 +446,8 @@ async def run(a, cluster):
         out["sp"] = await sp_checks(be, a, cluster, node0)
     if "spload" in steps:
         out["spload"] = await spload_checks(be, a, cluster, node0)
+    if "uwm" in steps:
+        out["uwm"] = await uwm_checks(be, a, cluster, node0)
     if "pe" in steps:
         w1 = be._new_handle(raw_of(node0, [a.gpu0], "PE_TP1_Only", 1, ["PE"]))
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))
