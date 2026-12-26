@@ -370,7 +370,10 @@ class RealBackend(Backend):
                 del RealBackend.pool[k]
         if evacuate and w.kind in ("dit_vae", "denoiser", "encoder"):
             await self._evacuate(w)
-        rep = await self.agent(w.node).call("kill", id=w.id, timeout=float(self.cfg.get("kill_grace_s", 2.0)))
+        # grace: SIGTERM -> SIGKILL delay on the agent. The RPC itself must outlive grace + reaping: an SGLang server
+        # (several processes) can take seconds to exit.
+        grace = float(self.cfg.get("kill_grace_s", 2.0))
+        rep = await self.agent(w.node).call("kill", id=w.id, grace=grace, timeout=grace + 90.0)
         for c in self.const_at.values():
             c.discard(w.id)
         self._log(kind="worker_retired", worker=w.id, **{k: rep.get(k) for k in ("exit_code", "kill_s", "lived_s", "shm_removed")})
@@ -899,7 +902,7 @@ class RealBackend(Backend):
                 st = await ag.call("status", timeout=30)
                 for wid, info in st["procs"].items():
                     if info["alive"]:
-                        await ag.call("kill", id=wid, timeout=10)
+                        await ag.call("kill", id=wid, grace=2.0, timeout=90)
             except Exception as exc:
                 print(f"shutdown on {node} failed: {exc!r}", flush=True)
         cls.pool.clear()

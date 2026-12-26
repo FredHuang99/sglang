@@ -147,6 +147,7 @@ async def run(a, cluster):
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))
         r = await asyncio.gather(be._launch(w1), be._launch(w2))
         out["pe_startup_s"] = {"tp1": r[0]["startup_s"], "tp2": r[1]["startup_s"]}
+        print("pe_startup_s", json.dumps(out["pe_startup_s"]), flush=True)
         ids = input_ids(0, 1, be.P["inp"])
 
         async def stream(w, ids, n, rid, abort_after=None):

@@ -29,6 +29,23 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def _live_group_members(pgid: int) -> list[int]:
+    """PIDs in process group pgid that are not zombies (from /proc)."""
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat", "rb") as f:
+                st = f.read().decode(errors="replace")
+        except OSError:
+            continue
+        rest = st[st.rfind(")") + 2:].split()          # fields after "pid (comm) "
+        if len(rest) > 2 and rest[2] == str(pgid) and rest[0] not in ("Z", "X"):
+            out.append(int(d))
+    return out
+
+
 def parse_cpulist(text: str) -> set[int]:
     out = set()
     for part in text.strip().split(","):
@@ -141,6 +158,20 @@ class Agent:
         p = info["popen"]
         while p.poll() is None:
             await asyncio.sleep(0.2)
+        # The worker is a session leader (start_new_session): its children (an SGLang server's scheduler and
+        # detokenizer, which hold the GPU) are in its process group. Do not free the GPU until all of them are gone.
+        # (Zombies do not count: they hold no GPU memory, and with `sleep` as the container's PID 1 nobody reaps them.)
+        info["group_left"] = 0
+        for i in range(200):
+            left = _live_group_members(p.pid)
+            if not left:
+                break
+            info["group_left"] = len(left)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.05)
         info["exit_code"] = p.returncode
         info["exit_t"] = time.time()
         info["fh"].close()
@@ -175,7 +206,7 @@ class Agent:
                 os.killpg(p.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            deadline = t0 + float(m.get("timeout", 2))     # a drained worker holds nothing: short grace, then SIGKILL
+            deadline = t0 + float(m.get("grace", 2))       # a drained worker holds nothing: short grace, then SIGKILL
             while p.poll() is None and time.time() < deadline:
                 await asyncio.sleep(0.05)
             if p.poll() is None:
@@ -183,10 +214,13 @@ class Agent:
                     os.killpg(p.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-        while "exit_t" not in info:
+        t_end = time.time() + 60
+        while "exit_t" not in info and time.time() < t_end:   # _reap: leader and its whole process group gone
             await asyncio.sleep(0.05)
+        if "exit_t" not in info:
+            return {"exit_code": None, "kill_s": time.time() - t0, "stuck": True}
         return {"exit_code": info["exit_code"], "kill_s": time.time() - t0, "lived_s": info["exit_t"] - info["spawn_t"],
-                "shm_removed": info.get("shm_removed")}
+                "shm_removed": info.get("shm_removed"), "group_left": info.get("group_left")}
 
     async def status(self, m):
         return {"procs": {k: {"pid": v["popen"].pid, "gpus": v["gpus"], "alive": v["popen"].poll() is None,
@@ -295,7 +329,7 @@ class Agent:
             try:
                 if m["op"] == "shutdown":
                     for wid in list(self.procs):
-                        await self.kill({"id": wid, "timeout": 10})
+                        await self.kill({"id": wid, "grace": 10})
                     await self.gpu_sampler_stop({})
                     out, stop_after = {}, True
                 else:
