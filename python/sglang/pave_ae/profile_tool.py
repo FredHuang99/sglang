@@ -220,6 +220,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--hardware", action="append", default=[], help="hardware_name=node (repeat)")
     ap.add_argument("--from-measured", help="skip measuring: build the overlay from a profile_measured_*.json")
+    ap.add_argument("--patch", action="append", default=[], help="JSON merged into the cluster file (as in smoke.py)")
     ap.add_argument("--startup-from", action="append", default=[],
                     help="DST=SRC: use SRC's startup times for DST (DST's node was slowed by other jobs)")
     ap.add_argument("--copy-hardware", action="append", default=[],
@@ -236,6 +237,9 @@ def main(argv=None):
         ap.error("--cluster and --hardware are required unless --from-measured is given")
     a.hardware = [tuple(x.split("=", 1)) for x in a.hardware]
     cluster = json.loads(Path(a.cluster).read_text())
+    from .smoke import merge
+    for patch in a.patch:
+        merge(cluster, json.loads(patch))
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:

@@ -439,6 +439,8 @@ class RealBackend(Backend):
                 env["CUDA_VISIBLE_DEVICES"] = str(vis)
         if w.kind == "pe" and self.cfg.get("uwm"):
             env["PAVE_UWM_ADDR"] = f"tcp://127.0.0.1:{self._uwm_port()}"
+        if w.kind != "pe":            # e.g. an allocator setting that the diffusion workers need on smaller GPUs
+            env.update({k: str(v) for k, v in (self.cfg.get("diffusion_env") or {}).items()})
         rep = await ag.call("spawn", id=w.id, argv=argv, gpus=self.phys_gpus(w.node, w.raw["gpu_ids"]), env=env,
                             log=f"{w.id}.log", numa="auto", cpus=cpus, exclude_cpus=exclude)
         w.spawn_reply = rep
