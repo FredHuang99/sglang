@@ -6,25 +6,84 @@
  "orchestrator_node": "a100_80g-01",
  "orchestrator_cpus": "60-63,124-127",
  "nodes": {
-  "a100_80g-01": {"host": "192.168.200.1", "data_ip": "192.168.200.1", "ib_device": "mlx5_0", "agent_port": 7100},
-  "h100-01": {"host": "192.168.200.2", "data_ip": "192.168.200.2", "ib_device": "mlx5_0", "agent_port": 7100}
+  "a100_80g-01": {
+   "host": "192.168.200.1",
+   "data_ip": "192.168.200.1",
+   "ib_device": "mlx5_0",
+   "agent_port": 7100
+  },
+  "h100-01": {
+   "host": "192.168.200.2",
+   "data_ip": "192.168.200.2",
+   "ib_device": "mlx5_0",
+   "agent_port": 7100
+  }
  },
- "node_alias": {"a100_40g-01": "a100_80g-01"},
+ "node_alias": {
+  "a100_40g-01": "a100_80g-01"
+ },
  "cpu_te_node": "a100_80g-01",
- "cpu_worker_cuda_visible": {"a100_80g-01": "7"},
+ "cpu_worker_cuda_visible": {
+  "a100_80g-01": "7"
+ },
  "te_cpus": "4-31,68-95",
  "te_cpu_threads": 56,
  "python": "python3",
- "env": {"HF_HUB_OFFLINE": "1", "NCCL_IB_DISABLE": "1", "NO_PROXY": "192.168.200.1,192.168.200.2,127.0.0.1,localhost"},
+ "env": {
+  "HF_HUB_OFFLINE": "1",
+  "NCCL_IB_DISABLE": "1",
+  "NO_PROXY": "192.168.200.1,192.168.200.2,127.0.0.1,localhost"
+ },
  "models": {
-  "pe7b": {"path": "/models/Hunyuan_PromptEnhancer_7B", "mem_fraction_static": 0.9, "extra_args": ["--trust-remote-code", "--disable-custom-all-reduce"]},
-  "qwen2.5-14b": {"path": "/pave/models/Qwen2.5-7B-Instruct", "comment": "14B does not fit one 32 GB GPU; the 5090 check uses 7B", "mem_fraction_static": 0.9, "extra_args": ["--disable-custom-all-reduce"]},
-  "wan2.1-t2v-1.3b": {"path": "/models/Wan2_1_T2V_1_3B", "server_args": {"model_id": "Wan2.1-T2V-1.3B-Diffusers"}},
-  "wan2.2-ti2v-5b": {"path": "/models/Wan2_2_TI2V_5B", "server_args": {"model_id": "Wan2.2-TI2V-5B-Diffusers"}}
+  "pe7b": {
+   "path": "/models/Hunyuan_PromptEnhancer_7B",
+   "mem_fraction_static": 0.9,
+   "extra_args": [
+    "--trust-remote-code",
+    "--disable-custom-all-reduce"
+   ]
+  },
+  "qwen2.5-14b": {
+   "path": "/pave/models/Qwen2.5-7B-Instruct",
+   "comment": "14B does not fit one 32 GB GPU; the 5090 check uses 7B",
+   "mem_fraction_static": 0.9,
+   "extra_args": [
+    "--disable-custom-all-reduce"
+   ]
+  },
+  "wan2.1-t2v-1.3b": {
+   "path": "/models/Wan2_1_T2V_1_3B",
+   "server_args": {
+    "model_id": "Wan2.1-T2V-1.3B-Diffusers"
+   }
+  },
+  "wan2.2-ti2v-5b": {
+   "path": "/models/Wan2_2_TI2V_5B",
+   "server_args": {
+    "model_id": "Wan2.2-TI2V-5B-Diffusers"
+   },
+   "env": {
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+   },
+   "env_comment": "W22 diffusion workers only: less fragmentation (25.4 GB reserved for 20.2 GB allocated without it)"
+  }
  },
  "video": {
-  "W21": {"height": 480, "width": 832, "num_frames": 81, "num_inference_steps": 50, "fps": 16},
-  "W22": {"height": 704, "width": 1280, "num_frames": 121, "num_inference_steps": 50, "fps": 24}
+  "W21": {
+   "height": 480,
+   "width": 832,
+   "num_frames": 81,
+   "num_inference_steps": 50,
+   "fps": 16
+  },
+  "W22": {
+   "height": 480,
+   "width": 832,
+   "num_frames": 121,
+   "num_inference_steps": 50,
+   "fps": 24
+  },
+  "W22_comment": "RTX 5090 (32 GB): W22 at 480x832 (121 frames, 50 steps); at AWS's 704x1280 the VAE decode runs out of memory even with expandable segments and a bf16 VAE. 480x832 peaked at 20.2 GB allocated / 25.4 GB reserved (.35, 2026-12-27)"
  },
  "weights_in_shm": true,
  "transport": "auto",

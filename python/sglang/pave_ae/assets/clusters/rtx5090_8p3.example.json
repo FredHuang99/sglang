@@ -66,7 +66,11 @@
    "path": "/models/Wan2_2_TI2V_5B",
    "server_args": {
     "model_id": "Wan2.2-TI2V-5B-Diffusers"
-   }
+   },
+   "env": {
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+   },
+   "env_comment": "W22 diffusion workers only: less fragmentation (25.4 GB reserved for 20.2 GB allocated without it)"
   }
  },
  "video": {
@@ -78,12 +82,13 @@
    "fps": 16
   },
   "W22": {
-   "height": 704,
-   "width": 1280,
+   "height": 480,
+   "width": 832,
    "num_frames": 121,
    "num_inference_steps": 50,
    "fps": 24
-  }
+  },
+  "W22_comment": "RTX 5090 (32 GB): W22 at 480x832 (121 frames, 50 steps); at AWS's 704x1280 the VAE decode runs out of memory even with expandable segments and a bf16 VAE. 480x832 peaked at 20.2 GB allocated / 25.4 GB reserved (.35, 2026-12-27)"
  },
  "weights_in_shm": true,
  "transport": "auto",
