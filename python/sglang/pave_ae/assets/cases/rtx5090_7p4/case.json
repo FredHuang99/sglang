@@ -1,0 +1,28 @@
+{
+ "pipeline": "HY_W21",
+ "nodes": [
+  {
+   "name": "a100_80g-01",
+   "hardware": "a100_80g",
+   "gpu_count": 7,
+   "hbm_per_gpu_gb": 80
+  },
+  {
+   "name": "h100-01",
+   "hardware": "h100",
+   "gpu_count": 4,
+   "hbm_per_gpu_gb": 80
+  }
+ ],
+ "templates": [
+  "PE_TP1_Only",
+  "PE_TP2_Only",
+  "DiT_VAE_Comb_SP1_Only"
+ ],
+ "profile_values_sha256": "bc80b1047af91d80514473f953842e3cba3467878c0cedf281c64440bdb54faa",
+ "files": [
+  "hunyuan_ilp/deployments/wan21_t2v_1_3b_cluster1_2048.json",
+  "hunyuan_ilp/deployments/wan21_t2v_1_3b_cluster1_512.json",
+  "hunyuan_ilp/flips/wan21_t2v_1_3b_cluster1.json"
+ ]
+}

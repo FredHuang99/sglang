@@ -1,0 +1,5 @@
+run_no,pipeline,policy,params,rate_frac_C0,rate_req_min,seed,request_file,slo_s,predicted_run_min,cum_hours_in_pipeline,sim_scored_requests,sim_attain_m5,sim_stop_s,sim_flips,sim_latency_p50_s,sim_latency_p99_s,real_scored_requests,real_attain_m5,real_stop_s,real_flips,real_latency_p50_s,real_latency_p99_s,notes
+1,HY_W21,static_low,,0.9,3.7526,8,HY_W21_rate0.9xC0_seed8.csv,828.8,43.5,0.72,99,1.0,2489.2,0,309.6,419.1,,,,,,,RTX 5090 7+4 function check: no flips (same request file as the other three)
+2,HY_W21,pave,,0.9,3.7526,8,HY_W21_rate0.9xC0_seed8.csv,828.8,41.7,1.42,99,1.0,2384.1,1,283.6,360.1,,,,,,,RTX 5090 7+4 function check: flip DiT->PE with DiT request migration
+3,HY_W21,dynamollm,period_s=120,0.9,3.7526,8,HY_W21_rate0.9xC0_seed8.csv,828.8,41.7,2.12,99,1.0,2380.8,1,309.6,470.6,,,,,,,RTX 5090 7+4 function check: flip DiT->PE without migration (drained)
+4,HY_W21,splitwise,theta_s=15,0.9,3.7526,8,HY_W21_rate0.9xC0_seed8.csv,828.8,41.9,2.81,99,1.0,2395.6,3,288.2,437.9,,,,,,,"RTX 5090 7+4 function check: conversions both ways (drained, no migration)"
