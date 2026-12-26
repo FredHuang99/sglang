@@ -34,8 +34,10 @@ BACKEND_KINDS = ("completion", "boundary", "ready")
 
 
 class LiveEngine(OsdiSimulator):
-    def __init__(self, *args, backend, scored_ids=None, stop_tick: int | None = None, slo_s: float | None = None, **kwargs):
+    def __init__(self, *args, backend, scored_ids=None, stop_tick: int | None = None, slo_s: float | None = None,
+                 progress_every_s: float | None = None, **kwargs):
         self.backend = backend
+        self.progress_every_s = progress_every_s
         self._booting = True
         super().__init__(*args, **kwargs)
         self._booting = False
@@ -222,10 +224,39 @@ class LiveEngine(OsdiSimulator):
         self.loop_stats["control_cpu_s"] += dt
         self.loop_stats["max_group_cpu_s"] = max(self.loop_stats["max_group_cpu_s"], dt)
 
+    def progress_line(self, wall_s: float) -> str:
+        """One status line for a person following a real run (not part of any result)."""
+        stages: dict = {}
+        for lane in self.lanes.values():
+            st = stages.setdefault(lane.stage, [0, 0, 0])
+            st[0] += lane.current is not None
+            st[1] += 1
+            st[2] += len(lane.queue)
+        stop = "" if self.stop_tick is None else f"/{seconds(self.stop_tick):.0f}"
+        scored = f" scored {self.scored_done}/{len(self.scored_ids)}" if self.scored_ids else ""
+        return (f"[{self.run_id}] wall {wall_s:.0f}s clock {self.clock:.0f}{stop}s arrived {len(self.arrived)}/"
+                f"{len(self.requests)} finished {self.completed}{scored} flips so far {len(self.flips)}"
+                f"{' (one in progress)' if self.transition is not None else ''} | busy/lanes/queued "
+                + " ".join(f"{s} {b}/{n}/{q}" for s, (b, n, q) in sorted(stages.items())))
+
+    async def _progress(self, every_s: float) -> None:
+        t0 = time.time()
+        while True:
+            await asyncio.sleep(every_s)
+            print(self.progress_line(time.time() - t0), flush=True)
+
     async def run_async(self) -> dict:
         self.check_endpoint()
         await self.backend.start([p for p in self.live.values()])
         self.backend.mark_run_start()
+        prog = asyncio.ensure_future(self._progress(self.progress_every_s)) if self.progress_every_s else None
+        try:
+            return await self._run_loop()
+        finally:
+            if prog is not None:
+                prog.cancel()
+
+    async def _run_loop(self) -> dict:
         clock = self.backend.clock
         while True:
             await clock.settle()

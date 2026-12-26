@@ -137,7 +137,8 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
                          initial_instances=pol.initial_instances, ladder=ladder, weight_fn=pol.weight_fn,
                          max_events=50_000_000, backend=backend,
                          scored_ids=scored if stop_rule else None, stop_tick=ticks(stop_s) if stop_rule else None,
-                         slo_s=5.0 * slo["L0_s"] if stop_rule else None)
+                         slo_s=5.0 * slo["L0_s"] if stop_rule else None,
+                         progress_every_s=float((cluster or {}).get("progress_every_s", 60)) if backend_kind == "real" else None)
         holder.update(engine=eng, backend=backend, journal=journal)
         try:
             return await eng.run_async()

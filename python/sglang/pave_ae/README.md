@@ -75,6 +75,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
 6. Simulator prediction for this cluster: `PAVE_AE_INPUTS=inputs_here PAVE_AE_REQUESTS=requests_here
    python -m sglang.pave_ae.runner matrix --backend profile --plan assets/plans/seed8_HY_W21_QW_W22.csv --out sim_here`.
 7. Real runs: same command with `--backend real --cluster cluster.json --out runs_here [--status-repo <git dir>]`.
+   A real run prints one progress line a minute (`progress_every_s` in the cluster file): run clock / stop time,
+   arrived, finished and scored requests, flips so far, and busy/lanes/queued per stage.
+   `assets/plans/rtx5090_HY_W21_check.csv`: the three HY_W21 runs (seed 8) of the RTX 5090 function check; its
+   sim_* columns come from the simulator on that cluster's re-profiled inputs.
    Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
    A failed run is retried once; re-running skips finished runs. `runner fill` writes the real columns.
 
