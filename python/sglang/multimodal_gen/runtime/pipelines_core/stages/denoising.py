@@ -1165,8 +1165,11 @@ class DenoisingStage(PipelineStage):
         denoising_end_time = time.time()
 
         if pave_stop is not None and pave_stop < num_timesteps:
-            if get_sp_world_size() > 1:
-                raise NotImplementedError("PAVE step-boundary pause is implemented for single-GPU DiT workers")
+            # With sequence parallelism the ranks stop at the same step (the PAVE worker's leader decides for all).
+            # Model-managed sharding (Wan: enable_sequence_shard) keeps the full latents and solver history on every
+            # rank, so the state is complete; stage-managed sharding would leave each rank a slice of it.
+            if get_sp_world_size() > 1 and getattr(batch, "did_sp_shard_latents", False):
+                raise NotImplementedError("PAVE step-boundary pause needs unsharded latents (model-managed sequence parallelism)")
             pave["paused_at"] = pave_stop
             pave["latents"] = latents.detach()
             pave["scheduler_state_out"] = pave_export_scheduler_state(self.scheduler)

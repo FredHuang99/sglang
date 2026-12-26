@@ -12,8 +12,12 @@ built so that the only difference from the simulator is where time comes from.
 - `backends/profile.py` — emulated workers that take exactly the profile time. On the virtual clock a run
   reproduces the simulator request for request (`tests/test_parity.py`: 24/24 runs identical).
 - `backends/real.py` — GPU workers: SGLang PE servers (TP1/TP2, cuda graphs for batch size 1, one request at a
-  time, greedy, exact rewrite lengths), a CPU text-encoder worker and single-GPU DiT / DiT+VAE workers
-  (`workers/diffusion.py`, on the disaggregation roles). Tensors are relayed by the orchestrator as raw frames.
+  time, greedy, exact rewrite lengths), a CPU text-encoder worker and DiT / DiT+VAE workers (`workers/diffusion.py`,
+  on the disaggregation roles). A DiT_VAE_Comb_SP2/SP4 placement (Cornserve-style on HY-W21 creates them at flips)
+  is one worker over its 2 / 4 GPUs: one process per GPU, SGLang's sequence parallelism (Ulysses attention, parallel
+  VAE decode); rank 0 takes the jobs and tells the other ranks what to run, in the same order on every rank, so the
+  DiT and VAE of such a worker take turns (a VAE job runs at the next denoising step boundary). During a run, a
+  worker that exits or a job without progress for `stall_timeout_s` (900 s) fails the run (the matrix retries it).
 - DiT migration: `multimodal_gen/.../stages/denoising.py` stops at a denoising-step boundary on request and
   exports latents + the multistep (UniPC) solver state; the destination resumes at that step.
 - PE migration: the request is aborted and re-prefilled on the destination with its prompt + produced tokens.
@@ -46,7 +50,11 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
 
 - `tests/cpu_harness/run.sh`: the real worker code without a GPU: real SGLang diffusion workers (TE, DiT, VAE) with
   tiny random-weight Wan2.1 / Wan2.2-TI2V models, two local agents as two machines, smoke.py's diffusion, noise,
-  warm-up and pause/resume steps for both pipelines. Run it after changing worker or data-plane code.
+  warm-up and pause/resume steps for both pipelines, and for HY-W21 the sp step on a 2-rank worker (gloo). Run it
+  after changing worker or data-plane code.
+- `tests/test_sp_group.py`: the n-GPU worker's rank-0 -> rank channel over gloo (any dtype, nested lists, dropped
+  jobs, cross-rank checks). `tests/fake_e2e.py --sp-smoke 2,4 --cases`: smoke.py's sp step with fake 2- and 4-rank
+  workers (every job's result compared across ranks).
 
 ## Bring-up on a new cluster
 
@@ -61,7 +69,9 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    Then `python -m sglang.pave_ae.runner preflight --cluster cluster.json` (GPUs free? RDMA up? env OK?).
 4. Smoke test (orchestrator node): `python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21
    --node0 <A> --node1 <B>`. Expect `noise.identical`, `migrate.same_video_as_uninterrupted` and
-   `pe_migrate.ok` all true.
+   `pe_migrate.ok` all true. `--steps sp --node0 <A> --sp-gpus 0,1` (then `0,1,2,3`) checks an n-GPU DiT+VAE worker:
+   a full request, its warm-up, a VAE job during another request's DiT on that worker (it must finish first) and
+   pause/resume on it; expect `sp ok` (every video equal to the first one).
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`
@@ -101,7 +111,3 @@ journal cost), `summary.json` (attainment at 5x, latency percentiles, flips, the
 request file), `requests.csv`, `attempts.jsonl.gz`, `flips.json`, `events.jsonl.gz` (simulator schema),
 `backend/jobs.jsonl` (every PE/TE/DiT/VAE job with orchestrator and worker wall times, video SHA-256 per request).
 Each node keeps worker logs and the GPU samples under the agent log dir, and the first decoded videos as mp4.
-
-## Not done yet
-
-Multi-GPU DiT workers (SP2/SP4) are used only by Cornserve-style on HY-W21; the real backend refuses them for now.

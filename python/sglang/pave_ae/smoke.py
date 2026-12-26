@@ -11,6 +11,10 @@ migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed 
            when node1 differs: RDMA path); the video hash must equal the uninterrupted run's
 pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
            with prompt + produced tokens, asking for exactly the rest
+sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>_Only, sequence parallel): a full
+           request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
+           worker (it must finish at a step boundary, before that DiT), and a DiT paused at step 10 and resumed on the
+           same worker; every video must equal the first one
 Writes smoke_<time>.json.
 """
 from __future__ import annotations
@@ -74,6 +78,86 @@ async def full_request(be, rid, te, dit, vae, seed=7, prompt="a small boat sails
         await asyncio.sleep(0.1)
     timings["sha256"] = be.hashes.get(rid)
     return timings
+
+
+async def vae_job(be, rid, w, save=True):
+    """VAE of a request whose DiT output is on w; returns (reply, video sha256)."""
+    r = be.req[rid]
+    be.hashes.pop(rid, None)
+    res = await be._job(w, "VAE", {"request_id": rid, "fields": r["dit_fields"], "save_sample": save,
+                                   "inputs": [{"key": r["dit"], "manifest": be.loc[r["dit"]]["manifest"], "free": "always"}]})
+    be.loc.pop(r["dit"], None)
+    for _ in range(600):
+        if rid in be.hashes:
+            break
+        await asyncio.sleep(0.1)
+    return res, be.hashes.get(rid)
+
+
+async def sp_checks(be, a, cluster, node0) -> dict:
+    gpus = [int(x) for x in a.sp_gpus.split(",")]
+    n = len(gpus)
+    tmpl = f"DiT_VAE_Comb_SP{n}_Only"
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
+    sp = be._new_handle(raw_of(node0, gpus, tmpl, n, ["DiT", "VAE"]))
+    recs = await asyncio.gather(be._launch(te), be._launch(sp))
+    out = {"template": tmpl, "node": node0, "gpus": gpus, "physical_gpus": be.phys_gpus(node0, gpus),
+           "startup_s": recs[1]["startup_s"], "worker_load_s": recs[1]["worker_load_s"]}
+    print("sp startup", json.dumps(out), flush=True)
+    out["full"] = await full_request(be, "sp1", te, sp, sp)
+    ref = out["full"]["sha256"]
+    print("sp full request", json.dumps(out["full"]), flush=True)
+
+    import types
+    phys = [types.SimpleNamespace(uid=f"smoke-{w.id}") for w in (te, sp)]
+    for p_, w in zip(phys, (te, sp)):
+        be.by_physical[p_.uid] = w
+    t0 = time.time()
+    await be._warmup(phys)
+    for p_ in phys:
+        be.by_physical.pop(p_.uid, None)
+    out["warmup_s"] = time.time() - t0
+    print("sp warmup", out["warmup_s"], flush=True)
+
+    # A VAE job arriving while a DiT job runs on the same n-GPU worker runs at the next step boundary.
+    prompt, seed = "a small boat sails across a calm lake at sunset", 7
+    for rid in ("sp2", "sp3"):
+        res = await be._job(te, "TE", be._te_header(rid, prompt, seed))
+        be._note_te(rid, te, res)
+        await be._ensure_inputs(rid, "DiT", sp)
+    res = await be._job(sp, "DiT", be._dit_header("sp2", sp, 0, "b0"))
+    be._note_dit("sp2", sp, res)
+    steps = []                     # (step, worker time when the GPU finished it)
+    slow = {"fake_step_s": 0.05} if cluster.get("fake_speed") else {}     # fake workers: a DiT long enough to interleave
+    fut = be._start_job(sp, "DiT", dict(be._dit_header("sp3", sp, 0, "c0"), **slow),
+                        on_step=lambda h: steps.append((h["step"], h["t"])))
+    while len(steps) < 3 and not fut.done():
+        await asyncio.sleep(0.02)
+    sent_at = len(steps)
+    vres, sha2 = await vae_job(be, "sp2", sp, save=False)
+    res3 = await fut
+    be._note_dit("sp3", sp, res3)
+    _, sha3 = await vae_job(be, "sp3", sp, save=False)
+    n_steps = int(be.video["num_inference_steps"])
+    step_s = [b[1] - a_[1] for a_, b in zip(steps, steps[1:])]
+    # worker clock: the VAE's compute ended before the DiT's, i.e. it ran at a step boundary of that DiT
+    out["vae_during_dit"] = {"vae_sent_after_dit_steps": sent_at, "vae_s": vres["t_end"] - vres["t_start"],
+                             "dit_steps_done_when_vae_ended": sum(1 for _, t in steps if t <= vres["t_end"]),
+                             "dit_s": res3["t_end"] - res3["t_start"],
+                             "median_step_s": sorted(step_s)[len(step_s) // 2] if step_s else None,
+                             "max_step_s": max(step_s) if step_s else None,
+                             "vae_before_dit_end": sent_at < n_steps and vres["t_end"] < res3["t_end"],
+                             "same_video": sha2 == ref and sha3 == ref}
+    print("sp vae during dit", json.dumps(out["vae_during_dit"]), flush=True)
+
+    out["pause_resume"] = await full_request(be, "sp4", te, sp, sp, pause_at=10, resume_on=sp)
+    out["pause_resume"]["same_video"] = out["pause_resume"]["sha256"] == ref
+    print("sp pause/resume", json.dumps(out["pause_resume"]), flush=True)
+    out["ok"] = bool(ref) and out["vae_during_dit"]["vae_before_dit_end"] and out["vae_during_dit"]["same_video"] \
+        and out["pause_resume"]["same_video"]
+    await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, sp)))
+    print("sp ok" if out["ok"] else "sp FAILED", flush=True)
+    return out
 
 
 async def run(a, cluster):
@@ -142,6 +226,8 @@ async def run(a, cluster):
             out["migrate"]["cross_machine"] = node0 != node1
             print("migrate", json.dumps(out["migrate"]), flush=True)
         await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in (te, d0, d1)))
+    if "sp" in steps:
+        out["sp"] = await sp_checks(be, a, cluster, node0)
     if "pe" in steps:
         w1 = be._new_handle(raw_of(node0, [a.gpu0], "PE_TP1_Only", 1, ["PE"]))
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))
@@ -196,6 +282,7 @@ def main(argv=None):
     ap.add_argument("--node1", default=None)
     ap.add_argument("--gpu0", type=int, default=0)
     ap.add_argument("--gpu1", type=int, default=1)
+    ap.add_argument("--sp-gpus", default="0,1", help="step sp: GPUs of node0 (cluster numbering) for the n-GPU worker")
     ap.add_argument("--out", default="/tmp/pave_ae")
     a = ap.parse_args(argv)
     cluster = json.loads(Path(a.cluster).read_text())

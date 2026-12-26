@@ -30,6 +30,7 @@ import itertools
 import json
 import os
 import random
+import re
 import time
 from pathlib import Path
 
@@ -40,8 +41,20 @@ from pave_sim.osdi.run import PIPELINES
 
 from .base import Backend
 
-TEMPLATE_ROLE = {"DiT_VAE_Comb_SP1_Only": "dit_vae", "DiT_SP1_Only": "denoiser", "TE_CPU": "encoder"}
 PE_TEMPLATES = {"PE_TP1_Only": 1, "PE_TP2_Only": 2}
+
+
+def template_role(template: str) -> tuple[str, int] | None:
+    """(worker role, GPUs) of a diffusion placement template the real backend runs; None if it does not run it.
+    DiT_VAE_Comb_SP<n>_Only / DiT_SP<n>_Only: one worker over n GPUs (sequence parallelism, workers/diffusion.py)."""
+    if template == "TE_CPU":
+        return ("encoder", 0)
+    m = re.fullmatch(r"(DiT_VAE_Comb|DiT)_SP(\d+)_Only", template)
+    if m is None:
+        return None
+    return ("dit_vae" if m.group(1) == "DiT_VAE_Comb" else "denoiser", int(m.group(2)))
+
+
 GENERATOR_KEY = {"wan2.1-t2v-1.3b": "W21", "wan2.2-ti2v-5b": "W22"}
 _ids = itertools.count()
 
@@ -138,6 +151,7 @@ class RealBackend(Backend):
         self.wall_t0 = None
         self.http = None
         self.pending_error = None
+        self.watchdog = None
         self.counts = {"pe": 0, "te": 0, "dit": 0, "vae": 0, "pause": 0, "launch": 0, "retire": 0, "reused": 0, "evacuated": 0}
 
     # ------------------------------------------------------------------ infrastructure
@@ -275,9 +289,12 @@ class RealBackend(Backend):
             if m.get("context_length"):
                 argv += ["--context-length", str(m["context_length"])]
             return argv + [str(x) for x in m.get("extra_args", [])]
-        role = TEMPLATE_ROLE.get(raw["template"])
-        if role is None:
-            raise NotImplementedError(f"template {raw['template']} (multi-GPU DiT) is not supported by the real backend yet")
+        tr = template_role(raw["template"])
+        if tr is None:
+            raise NotImplementedError(f"template {raw['template']} is not supported by the real backend")
+        role, width = tr
+        if role != "encoder" and width != len(raw["gpu_ids"]):
+            raise RuntimeError(f"{raw['template']} placed on {len(raw['gpu_ids'])} GPUs {raw['gpu_ids']}")
         m = self.models[self.P["generator"]]
         orch = f"tcp://{self.cfg['orchestrator_host']}:{int(self.cfg.get('orchestrator_port', 7200))}"
         argv = [py, "-m", f"{mod}.workers.diffusion", "--worker-id", w.id, "--orchestrator", orch, "--role", role,
@@ -289,6 +306,8 @@ class RealBackend(Backend):
             argv += ["--ib-device", n["ib_device"]]
         if self.cfg.get("diffusion_device") and role != "encoder":   # "cpu": CPU-only tests of the real worker code
             argv += ["--device", self.cfg["diffusion_device"]]
+        if width > 1:
+            argv += ["--sp", str(width)]
         if role == "encoder" and self.te_slot(w.raw).get("threads"):
             argv += ["--cpu-threads", str(self.te_slot(w.raw)["threads"])]
         if m.get("server_args"):
@@ -348,14 +367,14 @@ class RealBackend(Backend):
         self._log(kind="worker_ready", **rec)
         return rec
 
-    async def _dead_error(self, w: WorkerHandle, info: dict, what: str) -> RuntimeError:
+    async def _dead_error(self, w: WorkerHandle, info: dict, what: str, when: str = "before it was ready") -> RuntimeError:
         try:
             t = (await self.agent(w.node).call("tail", id=w.id))["text"]
         except Exception as exc:                            # agent gone too
             t = f"<no log: {exc!r}>"
         tail = "\n".join(t.splitlines()[-40:])
         self._log(kind="worker_died", worker=w.id, node=w.node, exit_code=info.get("exit_code"), log=info.get("log"))
-        return RuntimeError(f"{what} {w.id} on {w.node} exited with {info.get('exit_code')} before it was ready; "
+        return RuntimeError(f"{what} {w.id} on {w.node} exited with {info.get('exit_code')} {when}; "
                             f"log {info.get('log')} ends with:\n{tail}")
 
     async def _wait_ready(self, w: WorkerHandle) -> dict:
@@ -410,7 +429,7 @@ class RealBackend(Backend):
         self._log(kind="worker_retired", worker=w.id, **{k: rep.get(k) for k in ("exit_code", "kill_s", "lived_s", "shm_removed")})
 
     def _new_handle(self, raw) -> WorkerHandle:
-        kind = "pe" if raw["template"] in PE_TEMPLATES else TEMPLATE_ROLE.get(raw["template"], "unsupported")
+        kind = "pe" if raw["template"] in PE_TEMPLATES else (template_role(raw["template"]) or ("unsupported",))[0]
         node = self.node_of(raw)
         gid = "cpu" if not raw["gpu_ids"] else "g" + "_".join(str(g) for g in raw["gpu_ids"])
         wid = f"{node}.{gid}.{raw['template']}.{next(_ids)}.{int(time.time() * 1000) % 10**8}"
@@ -485,6 +504,40 @@ class RealBackend(Backend):
         super().mark_run_start()
         self.wall_t0 = time.time()
         self._log(kind="run_start")
+        self.watchdog = asyncio.ensure_future(self._watchdog())
+
+    async def _watchdog(self):
+        """During a run: a worker process that exits, or a job without progress for stall_timeout_s (a DiT job reports
+        every step), fails the run, so the matrix retries it with fresh workers instead of counting its requests as
+        missed. (An n-GPU worker exits as a whole when one of its ranks fails.)"""
+        period = float(self.cfg.get("watchdog_s", 10.0))
+        stall = float(self.cfg.get("stall_timeout_s", 900.0))
+        while self.pending_error is None:
+            await asyncio.sleep(period)
+            now = time.time()
+            for jid, job in list(self.jobs.items()):
+                idle = now - job.get("t_last", job["t_send"])
+                if idle > stall:
+                    self.fail(RuntimeError(f"job {jid} ({job['lane']}) on worker {job['worker'].id}: no progress for "
+                                           f"{idle:.0f} s (stall_timeout_s {stall:.0f})"))
+                    return
+            workers = [w for w in set(self.by_physical.values()) if w.alive and w.ready_info is not None]
+            for node in sorted({w.node for w in workers}):
+                try:
+                    procs = (await self.agent(node).call("status", timeout=30))["procs"]
+                except Exception as exc:
+                    self._log(kind="watchdog_status_failed", node=node, error=repr(exc))
+                    continue
+                for w in workers:
+                    info = procs.get(w.id) if w.node == node else None
+                    if info is not None and not info["alive"] and w.alive:
+                        for _ in range(25):           # the agent records the exit code once the process group is gone
+                            if info.get("exit_code") is not None:
+                                break
+                            await asyncio.sleep(0.2)
+                            info = (await self.agent(node).call("status", timeout=30))["procs"].get(w.id) or info
+                        self.fail(await self._dead_error(w, info, "worker", "during the run"))
+                        return
 
     # ------------------------------------------------------------------ worker messages
     async def _router_loop(self):
@@ -548,6 +601,7 @@ class RealBackend(Backend):
         if job is None:
             return
         if op == "step":
+            job["t_last"] = time.time()
             if job["on_step"] is not None:
                 job["on_step"](h)
             return
@@ -885,6 +939,9 @@ class RealBackend(Backend):
     # ------------------------------------------------------------------ end of run
     async def stop_all(self):
         """Stop in-flight work at the end of a run; keep the workers for the next run's start-up."""
+        if self.watchdog is not None:
+            self.watchdog.cancel()
+            self.watchdog = None
         for task in list(self.tasks):
             task.cancel()
         for jid, job in list(self.jobs.items()):

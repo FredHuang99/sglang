@@ -1,0 +1,94 @@
+{
+ "name": "rtx5090_35_sp",
+ "comment": "RTX 5090 check of the n-GPU DiT+VAE workers (DiT_VAE_Comb_SP2/SP4, used by Cornserve-style on HY-W21) on .35 alone while .36 is down: orchestrator, agent and the CPU TE all on .35; logical GPUs 0-3 = physical 4-7 (.35 GPUs 0-3 have locked clocks). Run inside the pave_ae container on .35: python3 -m sglang.pave_ae.smoke --cluster <this file> --pipeline HY_W21 --steps sp --node0 h100-01 --sp-gpus 0,1 (then 0,1,2,3). Weights are read from /models (not copied to /dev/shm: this check needs no PE model). Other settings as in rtx5090_7p4.example.json.",
+ "orchestrator_host": "127.0.0.1",
+ "orchestrator_port": 7200,
+ "orchestrator_node": "h100-01",
+ "orchestrator_cpus": "60-63,124-127",
+ "nodes": {
+  "h100-01": {
+   "host": "127.0.0.1",
+   "data_ip": "127.0.0.1",
+   "agent_port": 7100,
+   "gpu_map": [
+    4,
+    5,
+    6,
+    7
+   ]
+  }
+ },
+ "node_alias": {
+  "a100_40g-01": "a100_80g-01"
+ },
+ "cpu_te_node": "h100-01",
+ "cpu_worker_cuda_visible": {
+  "h100-01": "4"
+ },
+ "te_cpus": "4-31,68-95",
+ "te_cpu_threads": 56,
+ "python": "python3",
+ "env": {
+  "HF_HUB_OFFLINE": "1",
+  "NCCL_IB_DISABLE": "1",
+  "NO_PROXY": "127.0.0.1,localhost"
+ },
+ "models": {
+  "pe7b": {
+   "path": "/models/Hunyuan_PromptEnhancer_7B",
+   "mem_fraction_static": 0.9,
+   "extra_args": [
+    "--trust-remote-code",
+    "--disable-custom-all-reduce"
+   ]
+  },
+  "qwen2.5-14b": {
+   "path": "/models/Qwen2.5-7B-Instruct",
+   "comment": "14B does not fit one 32 GB GPU; the 5090 check uses 7B",
+   "mem_fraction_static": 0.9,
+   "extra_args": [
+    "--disable-custom-all-reduce"
+   ]
+  },
+  "wan2.1-t2v-1.3b": {
+   "path": "/models/Wan2_1_T2V_1_3B",
+   "server_args": {
+    "model_id": "Wan2.1-T2V-1.3B-Diffusers"
+   }
+  },
+  "wan2.2-ti2v-5b": {
+   "path": "/models/Wan2_2_TI2V_5B",
+   "server_args": {
+    "model_id": "Wan2.2-TI2V-5B-Diffusers"
+   }
+  }
+ },
+ "video": {
+  "W21": {
+   "height": 480,
+   "width": 832,
+   "num_frames": 81,
+   "num_inference_steps": 50,
+   "fps": 16
+  },
+  "W22": {
+   "height": 704,
+   "width": 1280,
+   "num_frames": 121,
+   "num_inference_steps": 50,
+   "fps": 24
+  }
+ },
+ "weights_in_shm": false,
+ "transport": "auto",
+ "pool_mb": 2048,
+ "regen_noise": true,
+ "cache_const": true,
+ "save_samples": 3,
+ "sample_dir": "/pave/work/samples_sp",
+ "agent_log_dir": "/pave/work/agent",
+ "gpu_sample_ms": 0,
+ "kill_grace_s": 2.0,
+ "ready_timeout_s": 900,
+ "prompt_seed": 0
+}

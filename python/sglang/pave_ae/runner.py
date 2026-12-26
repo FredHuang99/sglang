@@ -147,6 +147,9 @@ def run_one(pipeline, policy, rate, seed, out_root: Path, backend_kind="profile"
             http = getattr(backend, "http", None)        # a failed run skips the backend's stop_all
             if http is not None and not http.closed:
                 await http.close()
+            wd = getattr(backend, "watchdog", None)
+            if wd is not None:
+                wd.cancel()
 
     error = None
     try:
