@@ -659,13 +659,24 @@ class DiffusionWorker:
             raise RuntimeError(f"decoding failed: {getattr(ob, 'error', None)}")
         return ob.output
 
+    def _gpu_peak(self) -> dict:
+        """Peak GPU memory of this process so far (PyTorch's allocator), for sizing checks such as W22 on 32 GB cards."""
+        import torch
+        dev = getattr(self, "device", None)
+        if self.a.fake or dev is None or getattr(dev, "type", "cpu") != "cuda":
+            return {}
+        free, total = torch.cuda.mem_get_info(dev)
+        return {"gpu_peak_alloc_gb": round(torch.cuda.max_memory_allocated(dev) / 2**30, 2),
+                "gpu_peak_reserved_gb": round(torch.cuda.max_memory_reserved(dev) / 2**30, 2),
+                "gpu_free_gb": round(free / 2**30, 2), "gpu_total_gb": round(total / 2**30, 2)}
+
     def _vae_report(self, job: Job, h: dict, t0: float, t1: float, out):
         digest = None
         if self.a.fake:      # before the input is freed: the fake "video" is the input latents (maybe a view of the pool)
             digest = hashlib.sha256(out.contiguous().numpy().tobytes()).hexdigest()
         freed = self._free_inputs(h, "done")
         self.send({"op": "done", "job": job.id, "lane": "VAE", "request_id": h["request_id"], "shape": list(out.shape),
-                   "freed": freed, "t_start": t0, "t_end": t1})
+                   "freed": freed, "t_start": t0, "t_end": t1, **self._gpu_peak()})
         if digest is not None:
             self.send({"op": "video", "job": job.id, "request_id": h["request_id"], "sha256": digest, "sample": None})
         else:

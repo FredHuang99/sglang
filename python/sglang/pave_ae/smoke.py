@@ -85,7 +85,8 @@ async def full_request(be, rid, te, dit, vae, seed=7, prompt="a small boat sails
     res = await be._job(vae, "VAE", {"request_id": rid, "fields": r["dit_fields"], "save_sample": True,
                                      "inputs": [{"key": r["dit"], "manifest": be.loc[r["dit"]]["manifest"], "free": "always"}]})
     be.loc.pop(r["dit"], None)
-    timings.update(dit_to_vae_move_s=v1 - v0, vae_s=time.time() - v1, shape=res.get("shape"))
+    timings.update(dit_to_vae_move_s=v1 - v0, vae_s=time.time() - v1, shape=res.get("shape"),
+                   **{k: v for k, v in res.items() if k.startswith("gpu_")})
     for _ in range(600):
         if rid in be.hashes:
             break
@@ -493,9 +494,21 @@ async def run(a, cluster):
     return out
 
 
+def merge(base: dict, patch: dict) -> dict:
+    """Merge patch into base: nested dicts key by key, anything else replaced."""
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cluster", required=True)
+    ap.add_argument("--patch", action="append", default=[], help="JSON merged into the cluster file (dicts merge "
+                    "key by key), e.g. '{\"env\": {\"PYTORCH_CUDA_ALLOC_CONF\": \"expandable_segments:True\"}}'")
     ap.add_argument("--pipeline", default="HY_W21")
     ap.add_argument("--steps", default="agents,diffusion,noise,warmup,migrate,pe")
     ap.add_argument("--node0", default=None)
@@ -512,6 +525,8 @@ def main(argv=None):
     ap.add_argument("--out", default="/tmp/pave_ae")
     a = ap.parse_args(argv)
     cluster = json.loads(Path(a.cluster).read_text())
+    for patch in a.patch:
+        merge(cluster, json.loads(patch))
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
