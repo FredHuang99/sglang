@@ -18,8 +18,15 @@ built so that the only difference from the simulator is where time comes from.
   RTX 5090 and made the VAE 2.5x slower). A DiT_VAE_Comb_SP2/SP4 placement (Cornserve-style on HY-W21 creates them at
   flips) is one worker over its 2 / 4 GPUs: one process per GPU, SGLang's sequence parallelism (Ulysses attention,
   parallel VAE decode); rank 0 takes the jobs and tells the other ranks what to run, in the same order on every rank.
+  `dit_weight_load` in the cluster file: `"rank0-broadcast"` makes rank 0 of such a worker read the DiT and VAE
+  weights and broadcast them to the other ranks (the startup the simulator assumes for every policy); `"default"`
+  (the default) has every rank read them.
   During a run, a worker that exits or a job without progress for `stall_timeout_s` (900 s) fails the run (the
-  matrix retries it).
+  matrix retries it). Before time zero (start-up warm-up) a worker that exits fails the start-up too, and a message
+  to a worker that is gone fails what waits on it at once.
+- Run start-up warm-up (not timed): one TE job, then every DiT worker gets its own copy of the TE output and runs 2
+  denoising steps plus a decode on DiT+VAE workers, all DiT workers at the same time (`"warmup": "serial"` in the
+  cluster file runs them one after another).
 - DiT migration: `multimodal_gen/.../stages/denoising.py` stops at a denoising-step boundary on request and
   exports latents + the multistep (UniPC) solver state; the destination resumes at that step.
 - PE migration: the request is aborted and re-prefilled on the destination with its prompt + produced tokens.
@@ -32,7 +39,9 @@ built so that the only difference from the simulator is where time comes from.
 - `agent.py` — one per node: starts/stops workers (a converted GPU's new worker starts after the old one exited,
   2 s grace then SIGKILL, leftover shared memory removed), binds each worker to its GPU's NUMA node (the CPU TE and
   the orchestrator get dedicated cores), keeps model files in `/dev/shm`, `preflight` checks (including other users'
-  GPU processes). GPU sampling is off in timed runs (`gpu_sample_ms` > 0 for a functional demo only).
+  GPU processes). GPU sampling is off in timed runs (`gpu_sample_ms` > 0 for a functional demo only). An agent
+  stopped by SIGTERM / SIGINT / SIGHUP first stops its workers (they run in their own sessions and would keep
+  their GPUs).
 
 ## Experiment settings (same as the simulation)
 
@@ -76,7 +85,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    pause/resume on it; expect `sp ok` (every video equal to the first one). `--steps overlap --node0 <A> --gpu0 0`
    measures what a VAE job sent during a DiT on a one-GPU DiT+VAE worker costs that DiT (`vae_hidden`: 1 nothing,
    0 the VAE's time alone; about 0 since the VAE takes a turn at a step boundary) and how long the VAE takes; the sp
-   step reports the same for an n-GPU worker.
+   step reports the same for an n-GPU worker. `--steps spload --node0 <A> --sp-gpus 0,1,2,3` starts the n-GPU worker
+   once per weight-load mode (startup, load time, the mode in effect on each rank, one full request each; expect
+   `spload ok`: same video, broadcast in effect on every rank). `--steps warmup --warmup-gpus 2,3 --warmup-modes
+   serial,parallel` times the start-up warm-up on 4 DiT+VAE workers both ways (after one untimed round).
 5. Profile this cluster (keeps allocations, replaces timings):
    `python -m sglang.pave_ae.profile_tool --cluster cluster.json --pipeline HY_W21 --out inputs_here
    --hardware a100_80g=a100_80g-01 --hardware h100=h100-01`

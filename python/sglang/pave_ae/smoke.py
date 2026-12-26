@@ -6,7 +6,9 @@ python -m sglang.pave_ae.smoke --cluster cluster.json --pipeline HY_W21 [--steps
 agents     every agent answers; preflight summary (GPUs busy with other users' processes are listed)
 diffusion  CPU TE -> DiT (all steps) -> VAE on one GPU; times, video hash; DiT->VAE stays on the GPU
 noise      the DiT worker's regenerated initial noise equals the encoder's (SHA-256 of the latents)
-warmup     the run start-up's warm-up on these workers (TE, 2 DiT steps and a decode on each DiT+VAE worker)
+warmup     the run start-up's warm-up on these workers (TE, 2 DiT steps and a decode on each DiT+VAE worker), in each
+           of --warmup-modes (parallel: the DiT workers at the same time, as in a run; serial: one after another), with
+           more workers on --warmup-gpus
 migrate    the same request, DiT paused at step 10 on gpu0 of node0 and resumed on gpu1 of node1 (another machine
            when node1 differs: RDMA path); the video hash must equal the uninterrupted run's
 pe         PE TP1 streams 64 tokens; a second request is aborted after ~16 tokens and re-prefilled on a TP2 server
@@ -19,6 +21,9 @@ sp         a DiT+VAE worker over the GPUs --sp-gpus of node0 (DiT_VAE_Comb_SP<n>
            request (times, video hash), the warm-up, a VAE job sent while another request's DiT runs on the same
            worker (it must finish at a step boundary, before that DiT), a DiT paused at step 10 and resumed on the
            same worker, and one paused by the engine's pause message and resumed; every video must equal the first
+spload     the same n-GPU worker started once per --load-modes (default: every GPU reads the weights; rank0-broadcast:
+           one GPU reads them and broadcasts them to the others): startup and load time, the mode in effect on each
+           rank (from the worker log), and one full request each; the videos must be the same
 Writes smoke_<time>.json.
 """
 from __future__ import annotations
@@ -26,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import statistics
 import time
 from pathlib import Path
@@ -180,6 +186,43 @@ async def overlap_checks(be, a, cluster, node0) -> dict:
     return out
 
 
+async def spload_checks(be, a, cluster, node0) -> dict:
+    """n-GPU DiT+VAE worker started with each weight-load mode: startup, load time, which mode took effect on each
+    rank (from the worker log), and the video of one full request (must be the same in both modes)."""
+    gpus = [int(x) for x in a.sp_gpus.split(",")]
+    n = len(gpus)
+    tmpl = f"DiT_VAE_Comb_SP{n}_Only"
+    te = be._new_handle(raw_of(te_slots(cluster)[0]["node"], [], "TE_CPU", 0, ["TE"]))
+    await be._launch(te)
+    out = {"template": tmpl, "node": node0, "physical_gpus": be.phys_gpus(node0, gpus), "modes": {}}
+    for i, mode in enumerate(a.load_modes.split(",")):
+        be.cfg["dit_weight_load"] = mode
+        w = be._new_handle(raw_of(node0, gpus, tmpl, n, ["DiT", "VAE"]))
+        rec = await be._launch(w)
+        log = (await be.agent(w.node).call("tail", id=w.id, bytes=4_000_000))["text"]
+        eff = sorted(set(re.findall(r"Diffusion weight load mode requested=(\S+) effective=(\S+) component=(\S+) "
+                                    r"sp_rank=(\d+)", log)))
+        r = {"startup_s": rec["startup_s"], "worker_load_s": rec["worker_load_s"],
+             "effective": [f"{c}@rank{k}:{e}" for _, e, c, k in eff]}
+        r["full"] = await full_request(be, f"spload{i}", te, w, w)
+        out["modes"][mode] = r
+        print("spload", mode, json.dumps({k: v for k, v in r.items() if k != "full"}), "video", r["full"]["sha256"],
+              "dit_s", round(r["full"]["dit_s"], 2), flush=True)
+        await be._retire_worker(w, evacuate=False)
+    shas = {m: r["full"]["sha256"] for m, r in out["modes"].items()}
+    out["same_video"] = len(set(shas.values())) == 1
+    # the DiT's weights must come by broadcast on every rank; the VAE's too on GPUs (a CPU-resident VAE falls back)
+    out["broadcast_took_effect"] = all(
+        sum(x.startswith("transformer@") and x.endswith(":rank0-broadcast") for x in r["effective"]) == n
+        and (be.cfg.get("diffusion_device") == "cpu"
+             or sum(x.startswith("vae@") and x.endswith(":rank0-broadcast") for x in r["effective"]) == n)
+        for m, r in out["modes"].items() if m == "rank0-broadcast")
+    await be._retire_worker(te, evacuate=False)
+    print("spload ok" if out["same_video"] and out["broadcast_took_effect"] else "spload FAIL",
+          json.dumps({"same_video": out["same_video"], "broadcast_took_effect": out["broadcast_took_effect"]}), flush=True)
+    return out
+
+
 async def sp_checks(be, a, cluster, node0) -> dict:
     gpus = [int(x) for x in a.sp_gpus.split(",")]
     n = len(gpus)
@@ -308,15 +351,29 @@ async def run(a, cluster):
             be._drop_request("smoke-noise2")
         if "warmup" in steps:          # the run start-up's warm-up (TE + 2-step DiT + decode on every worker)
             import types
-            phys = [types.SimpleNamespace(uid=f"smoke-{w.id}") for w in (te, d0, d1)]
-            for p_, w in zip(phys, (te, d0, d1)):
+            taken = {a.gpu0} | ({a.gpu1} if node1 == node0 else set())
+            extra = [be._new_handle(raw_of(node0, [g], "DiT_VAE_Comb_SP1_Only", 1, ["DiT", "VAE"]))
+                     for g in dict.fromkeys(int(x) for x in a.warmup_gpus.split(",") if x.strip()) if g not in taken]
+            if extra:
+                await asyncio.gather(*(be._launch(w) for w in extra))
+            ws = [te, d0, d1, *extra]
+            phys = [types.SimpleNamespace(uid=f"smoke-{w.id}") for w in ws]
+            for p_, w in zip(phys, ws):
                 be.by_physical[p_.uid] = w
-            t0 = time.time()
-            await be._warmup(phys)
+            modes = a.warmup_modes.split(",")
+            if len(modes) > 1:          # compare on warm workers: one untimed round first
+                await be._warmup(phys)
+            out["warmup_s"] = {}
+            for mode in modes:
+                be.cfg["warmup"] = mode
+                t0 = time.time()
+                await be._warmup(phys)
+                out["warmup_s"][mode] = round(time.time() - t0, 3)
+                print("warmup", mode, f"dit_workers={len(ws) - 1}", out["warmup_s"][mode], flush=True)
             for p_ in phys:
                 be.by_physical.pop(p_.uid, None)
-            out["warmup_s"] = time.time() - t0
-            print("warmup", out["warmup_s"], flush=True)
+            if extra:
+                await asyncio.gather(*(be._retire_worker(w, evacuate=False) for w in extra))
         if "migrate" in steps:
             out["migrate"] = await full_request(be, "smoke2", te, d0, d1, pause_at=10, resume_on=d1)
             out["migrate"]["same_video_as_uninterrupted"] = out["migrate"]["sha256"] == out["diffusion"]["sha256"]
@@ -327,6 +384,8 @@ async def run(a, cluster):
         out["overlap"] = await overlap_checks(be, a, cluster, node0)
     if "sp" in steps:
         out["sp"] = await sp_checks(be, a, cluster, node0)
+    if "spload" in steps:
+        out["spload"] = await spload_checks(be, a, cluster, node0)
     if "pe" in steps:
         w1 = be._new_handle(raw_of(node0, [a.gpu0], "PE_TP1_Only", 1, ["PE"]))
         w2 = be._new_handle(raw_of(node0, [a.gpu1, a.gpu1 + 1], "PE_TP2_Only", 2, ["PE"]))
@@ -382,6 +441,12 @@ def main(argv=None):
     ap.add_argument("--gpu0", type=int, default=0)
     ap.add_argument("--gpu1", type=int, default=1)
     ap.add_argument("--sp-gpus", default="0,1", help="step sp: GPUs of node0 (cluster numbering) for the n-GPU worker")
+    ap.add_argument("--load-modes", default="default,rank0-broadcast", help="step spload: weight-load modes to start "
+                    "the n-GPU worker with, in this order")
+    ap.add_argument("--warmup-gpus", default="", help="step warmup: more one-GPU DiT+VAE workers on these GPUs of node0 "
+                    "(cluster numbering), besides the ones on --gpu0 and --gpu1")
+    ap.add_argument("--warmup-modes", default="parallel", help="step warmup: comma list of parallel, serial; with two "
+                    "or more, one untimed round runs first so each mode is timed on warm workers")
     ap.add_argument("--out", default="/tmp/pave_ae")
     a = ap.parse_args(argv)
     cluster = json.loads(Path(a.cluster).read_text())

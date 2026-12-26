@@ -347,6 +347,23 @@ class Agent:
                 ident, raw = await sock.recv_multipart()
                 asyncio.ensure_future(handle(ident, json.loads(raw)))
 
+        async def stop_on_signal(signum):
+            # Workers run in their own sessions, so they would outlive the agent and keep their GPUs: stop them first.
+            print(f"pave agent: signal {signum}, stopping {len(self.procs)} worker process groups", flush=True)
+            for wid in list(self.procs):
+                try:
+                    await self.kill({"id": wid, "grace": 2})
+                except Exception as exc:
+                    print(f"pave agent: stopping {wid} failed: {exc!r}", flush=True)
+            try:
+                await self.gpu_sampler_stop({})
+            except Exception:
+                pass
+            stop.set()
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            loop.add_signal_handler(sig, lambda s=sig: asyncio.ensure_future(stop_on_signal(s)))
         task = asyncio.ensure_future(recv_loop())
         await stop.wait()
         await asyncio.sleep(0.2)

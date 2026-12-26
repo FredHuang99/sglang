@@ -93,6 +93,8 @@ def build_server_args(a):
         kw.update(sp_degree=a.sp, ulysses_degree=a.sp, ring_degree=1, tp_size=1)
     if a.weight_load_mode:
         kw["diffusion_weight_load_mode"] = a.weight_load_mode
+        if a.weight_load_mode == "rank0-broadcast":      # rank 0 reads; the others receive over the SP group
+            kw["diffusion_weight_broadcast_components"] = ["transformer", "vae"]
     if a.attention_backend:
         kw["attention_backend"] = a.attention_backend
     kw.update(json.loads(a.server_args_json or "{}"))

@@ -112,6 +112,7 @@ class WorkerHandle:
         self.ready_info = None
         self.data = None                  # data-plane descriptor (diffusion workers)
         self.active_jobs: set[str] = set()
+        self.ctl_waiting: set[str] = set()     # control messages sent to this worker that wait for a reply
         self.alive = True
         self.physical_uid = None
 
@@ -308,6 +309,10 @@ class RealBackend(Backend):
             argv += ["--device", self.cfg["diffusion_device"]]
         if width > 1:
             argv += ["--sp", str(width)]
+            # "rank0-broadcast": one GPU of the worker reads the DiT and VAE weights and broadcasts them to the others
+            # (the startup the simulator assumes for every policy); "default": every GPU reads them itself
+            if self.cfg.get("dit_weight_load", "default") != "default":
+                argv += ["--weight-load-mode", self.cfg["dit_weight_load"]]
         if role == "encoder" and self.te_slot(w.raw).get("threads"):
             argv += ["--cpu-threads", str(self.te_slot(w.raw)["threads"])]
         if m.get("server_args"):
@@ -473,32 +478,92 @@ class RealBackend(Backend):
         self.loc.clear()
 
     async def _warmup(self, physicals):
-        """One short request through every lane before time zero (not timed): catches broken workers early."""
+        """One short request through every lane before time zero (not timed): catches broken workers early.
+
+        The TE runs once. Each DiT worker then gets its own copy of the TE output (a request of its own) and runs a
+        2-step DiT, plus a decode on a DiT+VAE worker, at the same time as the other DiT workers. Cluster key
+        "warmup": "serial" runs the DiT workers one after another instead (the old way, kept to compare)."""
         ws = [self.by_physical[p.uid] for p in physicals]
         te = next(w for w in ws if w.kind == "encoder")
+        dits = list(dict.fromkeys(w for w in ws if w.kind in ("denoiser", "dit_vae")))
+        serial = self.cfg.get("warmup", "parallel") == "serial"
         rid = f"warmup{next(_ids)}"
-        res = await self._job(te, "TE", self._te_header(rid, "a cat walks on the grass", 0))
-        self._note_te(rid, te, res)
-        t0 = time.time()
-        for w in ws:
-            if w.kind not in ("denoiser", "dit_vae"):
-                continue
-            await self._ensure_inputs(rid, "DiT", w)
-            h = self._dit_header(rid, w, start=0, attempt=f"w{next(_ids)}")
-            h["stop_after_steps"] = 2
-            res = await self._job(w, "DiT", h)
-            self._note_dit(rid, w, res)
-            skey = res["out"]["key"]
-            if w.kind == "dit_vae":      # decode the 2-step latents: same shapes as a real decode
-                await self._job(w, "VAE", {"request_id": rid, "fields": self.req[rid]["fields"],
-                                           "inputs": [{"key": skey, "manifest": res["out"]["manifest"], "free": "always",
-                                                       "rename": {"__resume_latents__": "latents"}, "only": ["latents"]}]})
-            else:
-                self._ctl_send(w, {"op": "free", "keys": [skey]})
-            self.loc.pop(skey, None)
-            self.req[rid]["resume"] = None
-        self._drop_request(rid)
-        self._log(kind="warmup_done", seconds=time.time() - t0)
+        took = {}
+        guard = asyncio.ensure_future(self._guard_jobs([te, *dits], "during the warm-up"))
+
+        async def one(i, w):
+            sub = f"{rid}.{i}"
+            await self._copy_te(rid, sub, w)
+            t1 = time.time()
+            await self._warm_dit(sub, w)
+            took[w.id] = round(time.time() - t1, 3)
+
+        try:
+            res = await self._job(te, "TE", self._te_header(rid, "a cat walks on the grass", 0))
+            self._note_te(rid, te, res)
+            t0 = time.time()
+            if serial:
+                for i, w in enumerate(dits):
+                    await one(i, w)
+            else:     # wait for every worker before raising, so no warm-up job is left running behind the error
+                outs = await asyncio.gather(*(one(i, w) for i, w in enumerate(dits)), return_exceptions=True)
+                errs = [o for o in outs if isinstance(o, BaseException)]
+                if errs:
+                    raise errs[0]
+        finally:
+            guard.cancel()
+            for i in range(len(dits)):
+                self._drop_request(f"{rid}.{i}")
+            self._drop_request(rid)
+        self._log(kind="warmup_done", seconds=time.time() - t0, mode="serial" if serial else "parallel",
+                  workers=len(dits), per_worker_s=took)
+
+    async def _guard_jobs(self, workers, when):
+        """Before time zero there is no watchdog: fail the jobs of a worker whose process is gone, so the start-up
+        does not wait forever on a dead worker."""
+        period = float(self.cfg.get("watchdog_s", 10.0))
+        while True:
+            await asyncio.sleep(period)
+            for node in sorted({w.node for w in workers}):
+                try:
+                    procs = (await self.agent(node).call("status", timeout=30))["procs"]
+                except Exception as exc:
+                    self._log(kind="guard_status_failed", node=node, error=repr(exc))
+                    continue
+                for w in workers:
+                    info = procs.get(w.id) if w.node == node else None
+                    if info is None or info["alive"] or not (w.active_jobs or w.ctl_waiting):
+                        continue
+                    self._fail_waits(w, await self._dead_error(w, info, "worker", when))
+
+    async def _copy_te(self, rid, sub, w):
+        """Give warm-up request `sub` its own copy of request `rid`'s TE output, on worker w (the source keeps it)."""
+        r = self.req[rid]
+        src = self.loc[r["te"]]
+        key = f"{sub}:te"
+        off = (await self._ctl(w, "alloc", key=key, size=src["size"]))["offset"]
+        self.req[sub] = {"pe_ids": [], "pe_text": [], "fields": json.loads(json.dumps(r["fields"]))}
+        if r.get("const"):
+            self.req[sub]["const"] = r["const"]
+        self.loc[key] = {"worker": w, "size": src["size"], "manifest": src["manifest"], "moving": None}
+        self.req[sub]["te"] = key          # registered before the push: a failed push still frees the slot
+        await self._ctl(src["worker"], "push", timeout=600, key=r["te"], dest=w.data, dest_offset=off, free_after=False)
+
+    async def _warm_dit(self, rid, w):
+        await self._ensure_inputs(rid, "DiT", w)
+        h = self._dit_header(rid, w, start=0, attempt=f"w{next(_ids)}")
+        h["stop_after_steps"] = 2
+        res = await self._job(w, "DiT", h)
+        self._note_dit(rid, w, res)
+        skey = res["out"]["key"]
+        if w.kind == "dit_vae":      # decode the 2-step latents: same shapes as a real decode
+            await self._job(w, "VAE", {"request_id": rid, "fields": self.req[rid]["fields"],
+                                       "inputs": [{"key": skey, "manifest": res["out"]["manifest"], "free": "always",
+                                                   "rename": {"__resume_latents__": "latents"}, "only": ["latents"]}]})
+        else:
+            self._ctl_send(w, {"op": "free", "keys": [skey]})
+        self.loc.pop(skey, None)
+        self.req[rid]["resume"] = None
 
     def mark_run_start(self) -> None:
         super().mark_run_start()
@@ -564,14 +629,39 @@ class RealBackend(Backend):
 
     def _ctl_send(self, w: WorkerHandle, msg: dict):
         router = RealBackend.shared["router"]
-        asyncio.ensure_future(router.send_multipart([w.id.encode(), json.dumps(msg).encode()]))
+        sent = asyncio.ensure_future(router.send_multipart([w.id.encode(), json.dumps(msg).encode()]))
+        sent.add_done_callback(lambda f: self._sent(w, msg, f))
+
+    def _sent(self, w: WorkerHandle, msg: dict, f):
+        """A send to a worker that is gone fails at once (the router knows no such peer): fail what waits on it."""
+        if f.cancelled() or f.exception() is None:
+            return
+        self._log(kind="send_failed", worker=w.id, op=msg.get("op"), error=repr(f.exception()))
+        self._fail_waits(w, RuntimeError(f"could not send {msg.get('op')} to worker {w.id} ({f.exception()!r}): "
+                                         f"its process is gone or not connected"))
+
+    def _fail_waits(self, w: WorkerHandle, err: Exception):
+        """Fail every job and control call that waits on worker w (it cannot answer any more)."""
+        for jid in list(w.active_jobs):
+            job = self.jobs.pop(jid, None)
+            if job is not None and not job["future"].done():
+                job["future"].set_exception(err)
+        for mid in list(w.ctl_waiting):
+            fut = RealBackend.shared["ctl"].pop(mid, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(err)
 
     async def _ctl(self, w: WorkerHandle, op: str, timeout: float = 120.0, **kw) -> dict:
         mid = f"m{next(_ids)}"
         fut = asyncio.get_running_loop().create_future()
         RealBackend.shared["ctl"][mid] = fut
-        self._ctl_send(w, {"op": op, "msg": mid, **kw})
-        rep = await asyncio.wait_for(fut, timeout)
+        w.ctl_waiting.add(mid)
+        try:
+            self._ctl_send(w, {"op": op, "msg": mid, **kw})
+            rep = await asyncio.wait_for(fut, timeout)
+        finally:
+            w.ctl_waiting.discard(mid)
+            RealBackend.shared["ctl"].pop(mid, None)
         if rep.get("error"):
             raise RuntimeError(f"{op} on {w.id} failed: {rep['error']}\n{rep.get('trace', '')}")
         return rep
