@@ -11,7 +11,11 @@ model. A GPU already holding more than --busy-mib of memory (someone else's job)
 fell off the bus and is still listed can break them on the node's good cards too), the import of SGLang's diffusion
 platform, and an NCCL all-reduce on 1 and on 2 GPUs (diffusion workers start NCCL even on one GPU).
 
-  python -m sglang.pave_ae.gpu_probe --gpus 0,1,2,3,4,5,7 [--seconds 3] [--size 8192] [--stack]
+--parallel loads all the GPUs asked for at the same time instead of one after the other (a load test for the shared
+power and PCIe path: run it for minutes with --seconds while hw_probe.sh -t logs power, clocks and kernel lines on the
+host). A card that falls off the bus under it stops CUDA on the whole node until a reboot.
+
+  python -m sglang.pave_ae.gpu_probe --gpus 0,1,2,3,4,5,7 [--seconds 3] [--size 8192] [--stack] [--parallel]
 """
 from __future__ import annotations
 
@@ -227,6 +231,7 @@ def main(argv=None):
     ap.add_argument("--busy-mib", type=float, default=1024.0)
     ap.add_argument("--stack", action="store_true", help="also check NVML's GPU list, the SGLang diffusion import and "
                     "NCCL on the first GPUs that pass")
+    ap.add_argument("--parallel", action="store_true", help="load all the GPUs asked for at once (a load test)")
     ap.add_argument("--child", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--child-import", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--child-nccl", type=int, nargs=3, default=None, help=argparse.SUPPRESS)
@@ -242,8 +247,17 @@ def main(argv=None):
     smi = smi_rows()
     wanted = [int(x) for x in a.gpus.split(",")] if a.gpus else sorted(smi)
     print(f"nvidia-smi reads {len(smi)} GPUs: {sorted(smi)}. One process per GPU with CUDA_VISIBLE_DEVICES=<n>, "
-          f"bf16 {a.size}x{a.size} matmul for {a.seconds:g} s:")
+          f"bf16 {a.size}x{a.size} matmul for {a.seconds:g} s" + (", all at the same time:" if a.parallel else ":"),
+          flush=True)
     by_bus = {row["bus"]: j for j, row in smi.items()}
+    done = {}
+    if a.parallel:                      # start every readable, idle GPU at once; report below in GPU order
+        todo = [k for k in wanted if k in smi and smi[k]["used_mib"] <= a.busy_mib]
+        threads = [threading.Thread(target=lambda k=k: done.__setitem__(k, run_child(k, a))) for k in todo]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
     good = []
     for k in wanted:
         r = smi.get(k)
@@ -258,7 +272,7 @@ def main(argv=None):
         if r["used_mib"] > a.busy_mib:
             print(f"  GPU {k}: busy ({r['used_mib']:.0f} MiB in use by someone) -> not benchmarked", flush=True)
             continue
-        res = run_child(k, a)
+        res = done[k] if k in done else run_child(k, a)
         if not res.get("ok"):
             print(f"  GPU {k}: CUDA fails with CUDA_VISIBLE_DEVICES={k} ({res.get('error')}) -> do not use", flush=True)
         elif res.get("bus") and res["bus"] != r["bus"]:

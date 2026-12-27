@@ -26,6 +26,7 @@ done
 ROOT=0
 [ "$(id -u)" = 0 ] && ROOT=1
 PAT='NVRM|Xid|fallen off|AER|PCIe Bus Error|pcieport|nvidia|mce|Hardware Error|EDAC|thermal|over-?current|power supply|PSU|surprise|link down|Link Down'
+SPAM='Error while waiting for GPU progress'   # nvidia-modeset repeats this every 5 s for a lost GPU; it buried the Xid lines
 ERRPAT='unspecified launch failure|fallen off|Xid|CUDA error|No accelerator|CUDA sees no device'
 
 sec() { printf '\n========== %s ==========\n' "$*"; }
@@ -97,13 +98,13 @@ root_run 'for g in $(lspci -D -d 10de: | awk "/VGA|3D/{print \$1}"); do p=$(read
 sec "Kernel log: NVIDIA Xid codes, GPU fell off the bus, PCIe AER, machine checks"
 echo "(Xid 79 = GPU fell off the bus; look at the times of our failures in the notes)"
 if [ "$ROOT" = 1 ]; then
-  run "dmesg -T | grep -iE '$PAT' | tail -n 300" 300
+  run "dmesg -T | grep -iE '$PAT' | grep -v '$SPAM' | tail -n 300" 300
   run "journalctl --list-boots --no-pager | tail -n 6"
-  run "journalctl -k -b -1 --no-pager | grep -iE '$PAT' | tail -n 300" 300
+  run "journalctl -k -b -1 --no-pager | grep -iE '$PAT' | grep -v '$SPAM' | tail -n 300" 300
   run "journalctl -b -1 --no-pager | tail -n 60" 60
 else
-  run "journalctl -k -b 0 --no-pager -q 2>&1 | grep -iE '$PAT|insufficient|permission' | tail -n 200" 200
-  run "journalctl -k -b -1 --no-pager -q 2>&1 | grep -iE '$PAT|insufficient|permission' | tail -n 200" 200
+  run "journalctl -k -b 0 --no-pager -q 2>&1 | grep -iE '$PAT|insufficient|permission' | grep -v '$SPAM' | tail -n 200" 200
+  run "journalctl -k -b -1 --no-pager -q 2>&1 | grep -iE '$PAT|insufficient|permission' | grep -v '$SPAM' | tail -n 200" 200
   echo
   echo "(dmesg, the previous boot's full journal and its last lines need root: run this script with sudo)"
 fi

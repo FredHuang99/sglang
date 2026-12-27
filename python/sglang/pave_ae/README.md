@@ -142,7 +142,14 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    CUDA_VISIBLE_DEVICES as numbers (it asks NVML about them), so GPUs are chosen by number, not UUID, inside a container.
    NCCL and SGLang's diffusion runtime also walk every GPU NVML lists at start-up (the runtime now skips one it cannot
    read): `gpu_probe --gpus ... --stack` checks that walk, the SGLang import and an NCCL all-reduce on 1 and 2 GPUs
-   before a run (`stack ok`). `plans/rtx5090_6p4_HY_W21_all6.csv` (case `cases/rtx5090_6p4`, .36 GPUs 0-5) is the
+   before a run (`stack ok`). When a card falls off the bus (kernel: Xid 79, then Xid 154 "Node Reboot Required" on
+   every GPU), `gpu_diag.sh` writes the after-the-fact report (Xid lines, PCIe state, BMC log, our worker errors) and
+   `sudo bash hw_probe.sh` the configuration the GPU-drop threads on GitHub and the NVIDIA forums ask about (BMC
+   event-log state, every BMC sensor and PSU FRU, PCIe error masks and retimers of each GPU link, GPU power limits and
+   replay/power-brake counters, driver parameters, Xid lines of the last boots); `hw_probe.sh -t SECONDS` logs GPU
+   power, clocks, temperature and PCIe link each second, BMC and PSU input power, counters and kernel Xid lines on the
+   host during a load test such as `gpu_probe --gpus ... --seconds 900 --parallel` (all listed GPUs loaded at once).
+   `plans/rtx5090_6p4_HY_W21_all6.csv` (case `cases/rtx5090_6p4`, .36 GPUs 0-5) is the
    fallback if a second .36 GPU has to go; on 6 + 4 the HY_W21 flip adds only 4% at the long length (1840 tokens; 17% on
    7 + 4), so PAVE does not flip there (simulator, any rate). Qwen-W22 on another check cluster: `resolve solve --inputs
    <QW inputs> --pipeline QW_W22 --node a100_40g-01=a100_40g:<n> --node h100-01=h100:4 --templates PE_TP1_Only
