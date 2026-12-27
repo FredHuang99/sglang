@@ -57,7 +57,12 @@ def child(index: int, size: int, seconds: float) -> dict:
     """Runs with CUDA_VISIBLE_DEVICES=index: which card is CUDA device 0, and how fast is it."""
     import torch
     if torch.cuda.device_count() < 1:
-        return {"ok": False, "error": "CUDA sees no device"}
+        try:                            # why: CUDA's own error, if it gives one
+            torch.cuda.init()
+            why = ""
+        except Exception as exc:
+            why = f" ({str(exc).splitlines()[0][:160]})" if str(exc) else ""
+        return {"ok": False, "error": "CUDA sees no device" + why}
     p = torch.cuda.get_device_properties(0)
     bus = None
     if hasattr(p, "pci_bus_id"):
@@ -264,6 +269,13 @@ def main(argv=None):
             print(f"  GPU {k}: {res['tflops']:6.1f} TFLOPS, SM clock under load {res['sm']} MHz (max {r['max_sm_mhz']} MHz, "
                   f"power limit {r['power_limit_w']} W), {same}", flush=True)
             good.append(k)
+    if wanted and not good:
+        w = nvml_walk()
+        lost = [i for i, g in w.get("gpus", {}).items() if not g["ok"]]
+        if lost:
+            print(f"  -> NVML cannot read GPU {', '.join(map(str, lost))}: a card that fell off the bus stops CUDA in every "
+                  "process that can see it, whatever CUDA_VISIBLE_DEVICES says. Reboot, then give the container only the "
+                  "good GPUs (docker --gpus device=<their UUIDs>).", flush=True)
     if a.stack:
         stack_checks(good)
 
