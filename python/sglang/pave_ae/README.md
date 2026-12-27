@@ -146,7 +146,10 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    every GPU), `gpu_diag.sh` writes the after-the-fact report (Xid lines, PCIe state, BMC log, our worker errors) and
    `sudo bash hw_probe.sh` the configuration the GPU-drop threads on GitHub and the NVIDIA forums ask about (BMC
    event-log state, every BMC sensor and PSU FRU, PCIe error masks and retimers of each GPU link, GPU power limits and
-   replay/power-brake counters, driver parameters, Xid lines of the last boots); `hw_probe.sh -t SECONDS` logs GPU
+   replay/power-brake counters, driver parameters, Xid lines of the last boots, card model clues such as subsystem id
+   and fan count, BIOS settings visible from Linux; `-r` also asks the BMC over Redfish, read-only, for PSU models and
+   redundancy mode, firmware versions and the BIOS settings, with `hw_query.py`, standard library only, which also runs
+   on a laptop on the management network); `hw_probe.sh -t SECONDS` logs GPU
    power, clocks, temperature and PCIe link each second, BMC and PSU input power, counters and kernel Xid lines on the
    host during a load test such as `gpu_probe --gpus ... --seconds 900 --parallel` (all listed GPUs loaded at once).
    `plans/rtx5090_6p4_HY_W21_all6.csv` (case `cases/rtx5090_6p4`, .36 GPUs 0-5) is the
