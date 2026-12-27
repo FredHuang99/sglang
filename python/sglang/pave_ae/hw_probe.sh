@@ -17,7 +17,8 @@
 #
 # Watch mode writes, with a letter in front of each line: G every GPU once a second (power, clocks, temperature,
 # utilisation, PCIe link, clock-event reasons), B the BMC power reading and each PSU's input power every 5 s,
-# R every GPU's PCIe replay, power-brake and thermal-slowdown counters every 30 s, K kernel Xid/PCIe lines as they come.
+# R every GPU's PCIe error counters (its own, see hw_query.py pcie), power-brake and thermal-slowdown time every 30 s,
+# K kernel Xid/PCIe lines as they come.
 # The file is synced to disk every 5 s, so a hard reset loses at most a few seconds.
 # OUT defaults to /tmp/hw_probe_<host>_<time>_<user>.txt (mode 644).
 set -u
@@ -138,6 +139,15 @@ EOF
   run 'for d in /sys/devices/system/cpu/cpu0/cpuidle/state*; do printf "%s disabled=%s latency_us=%s\n" "$(cat $d/name)" "$(cat $d/disable)" "$(cat $d/latency)"; done' 20
   root_run "dmesg | grep -iE 'DMAR: IOMMU enabled|DMAR-IR|iommu: Default domain|x2apic' | head -n 8" 10
 
+  sec "PCIe link errors: per slot (root port and device), counters kept by each GPU, PCIe events in the BMC log"
+  echo "(The BIOS masks correctable and link-down errors, so they reach neither Linux nor the BMC; these three views do"
+  echo " not depend on that: the root ports' error-source register, the GPUs' own counters, and the older BMC events.)"
+  if have python3; then
+    root_run "python3 -I '$HERE/hw_query.py' aer" 200
+    run "python3 -I '$HERE/hw_query.py' pcie" 30
+    root_run "python3 -I '$HERE/hw_query.py' sel" 100
+  fi
+
   sec "System"
   run "uptime; uptime -s"
   run "uname -r; cat /proc/cmdline"
@@ -151,10 +161,7 @@ EOF
     root_run "ipmitool lan print 1 | grep -E 'IP Address|MAC Address|Subnet Mask|Default Gateway IP'"
     root_run "ipmitool sel info"
     root_run "ipmitool sel time get; date"
-    root_run "ipmitool sel elist | grep -v 'System Boot Initiated' | tail -n 60" 60
-    echo
-    echo "## raw records of the last PCIe / power events (Event Data may name the bus of the device)"
-    root_run 'for id in $(ipmitool sel elist | grep -iE "Critical Interrupt|Bus |PCI|Power Supply|Voltage|Current|Power Unit" | tail -n 8 | awk "{print \$1}"); do ipmitool sel get 0x$id | grep -E "Record ID|Timestamp|Sensor|Event Type|Event Direction|Event Data|Description"; echo; done' 120
+    root_run "ipmitool sel elist | tail -n 80" 80
   else
     echo "ipmitool is not installed: the BMC web page shows the same event log and sensors"
   fi
@@ -223,8 +230,11 @@ watch_mode() {   # watch_mode SECONDS
     echo "G (nvidia-smi not found)"
   fi
   counters() {
-    timeout 30 nvidia-smi -q 2>/dev/null | awk -v t="$(date +%T)" '/^GPU 0000/{g=$2}
-      /Replays Since Reset|Replay Number Rollovers|HW Power Braking|HW Thermal Slowdown +: [0-9]/{sub(/^ +/, ""); gsub(/ +/, " "); print "R " t " " g " " $0}'
+    local t
+    t=$(date +%T)
+    timeout 30 nvidia-smi -q 2>/dev/null | awk -v t="$t" '/^GPU 0000/{g=$2}
+      /HW Power Braking|HW Thermal Slowdown +: [0-9]/{sub(/^ +/, ""); gsub(/ +/, " "); print "R " t " " g " " $0}'
+    have python3 && timeout 30 python3 -I "$HERE/hw_query.py" pcie 2>&1 | sed "s/^/R $t /"
   }
   if have nvidia-smi; then
     counters

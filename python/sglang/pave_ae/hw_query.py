@@ -9,6 +9,19 @@ laptop:
       An RTX 5090 caps its power limit at what its 16-pin cable's sense pins announce, so 575 W means the cable was
       recognised as a 600 W cable (by NVIDIA's design; the cable type and seating still need a look).
 
+  python3 hw_query.py pcie
+      Per GPU, the PCIe link error counters the GPU itself keeps since the driver loaded (replays, recoveries,
+      correctable, receiver, bad TLP / DLLP, NAKs, LCRC, lane, non-fatal, fatal errors). They count whatever the BIOS
+      masks. A link-speed change (idle <-> load) also passes through recovery, so compare recoveries between GPUs.
+
+  sudo python3 hw_query.py aer
+      For every slot dmidecode lists: the PCIe error status of its root port (and which device last sent it a
+      correctable-error message) and of the device in it.
+
+  sudo python3 hw_query.py sel
+      The BMC event log's PCIe (Critical Interrupt) and power events, with byte 2 of the PCIe events' Event Data read
+      as the bus of the device (a common OEM layout, to be confirmed) and mapped to its slot.
+
   python3 hw_query.py redfish [--host BMC] [--user USER]
       Read-only GET requests to the BMC's Redfish service: BMC and firmware versions, power supplies (model,
       firmware, capacity, input voltage, input and output power), their redundancy mode, fans, the BIOS settings with
@@ -27,6 +40,7 @@ import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -47,33 +61,220 @@ def _call(nv, fn, *args):
     return None if f is None else f(*args)
 
 
-def fans() -> int:
+def _nvml():
+    """Loaded and initialised NVML, or None (reason printed)."""
     try:
         nv = ctypes.CDLL("libnvidia-ml.so.1")
     except OSError as exc:
         print(f"NVML library libnvidia-ml.so.1 not found ({exc})")
-        return 1
+        return None
     rc = nv.nvmlInit_v2()
     if rc:
         print(f"nvmlInit failed (NVML error {rc})")
-        return 1
+        return None
+    return nv
+
+
+def _gpus(nv):
+    """(index, handle or None, NVML error, PCI bus id) for every GPU NVML lists."""
+    n = ctypes.c_uint(0)
+    nv.nvmlDeviceGetCount_v2(ctypes.byref(n))
+    for i in range(n.value):
+        h = ctypes.c_void_p()
+        rc = nv.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h))
+        if rc:
+            yield i, None, rc, "?"
+            continue
+        pci = _PciInfo()
+        bus = pci.busId.decode(errors="replace") if _call(nv, "nvmlDeviceGetPciInfo_v3", h, ctypes.byref(pci)) == 0 \
+            else "?"
+        yield i, h, 0, bus
+
+
+def _slot_map() -> dict:
+    """PCI bus (two hex digits) of the device in each slot -> slot name, from dmidecode -t 9 and sysfs (root only)."""
     try:
-        n = ctypes.c_uint(0)
-        nv.nvmlDeviceGetCount_v2(ctypes.byref(n))
-        print(f"NVML lists {n.value} GPUs (fans: 1 = usually a blower card, 2-3 = open-air cooler, "
-              "not supported = passive card)")
-        for i in range(n.value):
-            h = ctypes.c_void_p()
-            rc = nv.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h))
-            if rc:
+        out = subprocess.run(["dmidecode", "-t", "9"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    m, name = {}, None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Designation:"):
+            name = line.split(":", 1)[1].strip()
+        elif line.startswith("Bus Address:") and name:
+            rp = line.split(":", 1)[1].strip()
+            try:
+                kids = [k for k in os.listdir(f"/sys/bus/pci/devices/{rp}") if re.match(r"[0-9a-f]{4}:[0-9a-f]{2}:", k)]
+            except OSError:
+                kids = []
+            for k in kids:
+                m.setdefault(k.split(":")[1], name)
+            name = None
+    return m
+
+
+def _slot_of(bus_id: str, slots: dict) -> str:
+    """'PEIB 0 Slot 4' for a bus id like 00000000:27:00.0, or ''."""
+    parts = bus_id.lower().split(":")
+    return slots.get(parts[-2], "") if len(parts) >= 2 else ""
+
+
+class _Value(ctypes.Union):    # nvmlValue_t
+    _fields_ = [("dVal", ctypes.c_double), ("uiVal", ctypes.c_uint), ("ulVal", ctypes.c_ulong),
+                ("ullVal", ctypes.c_ulonglong), ("sllVal", ctypes.c_longlong), ("siVal", ctypes.c_int),
+                ("usVal", ctypes.c_ushort)]
+
+
+class _FieldValue(ctypes.Structure):    # nvmlFieldValue_t
+    _fields_ = [("fieldId", ctypes.c_uint32), ("scopeId", ctypes.c_uint32), ("timestamp", ctypes.c_int64),
+                ("latencyUsec", ctypes.c_int64), ("valueType", ctypes.c_uint), ("nvmlReturn", ctypes.c_uint),
+                ("value", _Value)]
+
+
+PCIE_FIELDS = ((94, "replay"), (95, "replay_rollover"), (169, "recovery"), (173, "correctable"), (175, "receiver"),
+               (176, "bad_tlp"), (178, "bad_dllp"), (174, "nak_rcvd"), (177, "nak_sent"), (182, "lcrc"),
+               (183, "lane"), (179, "nonfatal"), (180, "fatal"), (181, "unsupp_req"))
+
+
+def pcie() -> int:
+    nv = _nvml()
+    if nv is None:
+        return 1
+    slots = _slot_map()
+    try:
+        print("PCIe link error counters kept by each GPU since the driver loaded (n/a: not supported, "
+              "noperm: needs root, -: GPU unreadable)")
+        for i, h, rc, bus in _gpus(nv):
+            if h is None:
+                print(f"GPU {i}: cannot be opened (NVML error {rc})")
+                continue
+            arr = (_FieldValue * len(PCIE_FIELDS))()
+            for k, (fid, _) in enumerate(PCIE_FIELDS):
+                arr[k].fieldId = fid
+            rc = _call(nv, "nvmlDeviceGetFieldValues", h, len(PCIE_FIELDS), arr)
+            vals = []
+            for k, (_, name) in enumerate(PCIE_FIELDS):
+                if rc is None or rc:
+                    vals.append(f"{name}=-")
+                    continue
+                r = arr[k].nvmlReturn
+                if r == 0:
+                    v = arr[k].value
+                    x = {0: v.dVal, 1: v.uiVal, 2: v.ulVal, 3: v.ullVal, 4: v.sllVal, 5: v.siVal,
+                         6: v.usVal}.get(arr[k].valueType, v.ullVal)
+                    vals.append(f"{name}={x:g}" if isinstance(x, float) else f"{name}={x}")
+                else:
+                    vals.append(f"{name}={'n/a' if r == 3 else 'noperm' if r == 4 else 'e' + str(r)}")
+            where = _slot_of(bus, slots)
+            print(f"GPU {i}  {bus}" + (f"  ({where})" if where else "") + "  " + " ".join(vals))
+    finally:
+        nv.nvmlShutdown()
+    return 0
+
+
+def _lspci_lines(bdf: str, keys) -> list:
+    try:
+        out = subprocess.run(["lspci", "-vvv", "-s", bdf], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [ln.strip() for ln in out.splitlines() if any(ln.strip().startswith(k) for k in keys)]
+
+
+def aer() -> int:
+    try:
+        out = subprocess.run(["dmidecode", "-t", "9"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"dmidecode failed ({exc})")
+        return 1
+    pairs, name = [], None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Designation:"):
+            name = line.split(":", 1)[1].strip()
+        elif line.startswith("Bus Address:") and name:
+            pairs.append((name, line.split(":", 1)[1].strip()))
+            name = None
+    senders = []
+    for name, rp in pairs:
+        try:
+            kids = sorted(k for k in os.listdir(f"/sys/bus/pci/devices/{rp}") if re.match(r"[0-9a-f]{4}:", k))
+        except OSError:
+            continue                                # no such root port (an unavailable slot)
+        print(f"## {name}: root port {rp}, device {' '.join(kids) or 'none'}")
+        for ln in _lspci_lines(rp, ("UESta", "CESta", "RootSta: CE", "ErrorSrc")):
+            print(f"   port   {ln}")
+            mm = re.search(r"ERR_COR: ([0-9a-f]{4})", ln)
+            if mm and mm.group(1) != "0000":
+                v = int(mm.group(1), 16)
+                senders.append(f"{name} ({v >> 8:02x}:{(v >> 3) & 0x1f:02x}.{v & 7})")
+        for k in kids[:2]:
+            for ln in _lspci_lines(k, ("UESta", "CESta")):
+                print(f"   {k[5:]} {ln}")
+    print("devices that sent their root port a correctable-error message since boot: "
+          + (", ".join(senders) if senders else "none"))
+    return 0
+
+
+def sel() -> int:
+    try:
+        out = subprocess.run(["ipmitool", "sel", "elist"], capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"ipmitool failed ({exc})")
+        return 1
+    slots = _slot_map()
+    picked = [ln.split("|")[0].strip() for ln in out.splitlines()
+              if re.search(r"Critical Interrupt|Power Unit|Power Supply", ln)]
+    print(f"{len(picked)} PCIe (Critical Interrupt) and power events in the BMC event log; for PCIe events byte 2 of "
+          "Event Data is read as the bus of the device (common OEM layout, to be confirmed)")
+    per_slot = {}
+    for rid in picked[-80:]:
+        try:
+            rec = subprocess.run(["ipmitool", "sel", "get", "0x" + rid], capture_output=True, text=True,
+                                 timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        ts = desc = data = stype = ""
+        for ln in rec.splitlines():
+            k, _, v = ln.partition(":")
+            k, v = k.strip(), v.strip()
+            if k == "Timestamp" and not ts:
+                ts = v
+            elif k.startswith("Event Data") and not data:
+                data = v
+            elif k == "Description" and not desc:
+                desc = v
+            elif k == "Sensor Type" and not stype:
+                stype = v
+        line = f"  {rid}  {ts}  {stype}: {desc}  data {data}"
+        if "Critical Interrupt" in stype and len(data) >= 4:
+            bus = data[2:4].lower()
+            where = slots.get(bus, "")
+            line += f"  -> bus {bus}" + (f" = {where}" if where else "")
+            per_slot[f"bus {bus}" + (f" ({where})" if where else "")] = \
+                per_slot.get(f"bus {bus}" + (f" ({where})" if where else ""), 0) + 1
+        print(line)
+    if per_slot:
+        print("PCIe events per bus: " + ", ".join(f"{k}: {v}" for k, v in sorted(per_slot.items())))
+    return 0
+
+
+def fans() -> int:
+    nv = _nvml()
+    if nv is None:
+        return 1
+    slots = _slot_map()
+    try:
+        print("fans: 1 = usually a blower card, 2-3 = open-air cooler, not supported = passive card")
+        for i, h, rc, bus in _gpus(nv):
+            if h is None:
                 print(f"GPU {i}: cannot be opened (NVML error {rc}{': GPU is lost' if rc == 15 else ''})")
                 continue
             name = ctypes.create_string_buffer(96)
             nv.nvmlDeviceGetName(h, name, 96)
             pci = _PciInfo()
-            bus, sub = "?", "?"
+            sub = "?"
             if _call(nv, "nvmlDeviceGetPciInfo_v3", h, ctypes.byref(pci)) == 0:
-                bus = pci.busId.decode(errors="replace")
                 sub = f"{pci.pciSubSystemId & 0xFFFF:04x}:{pci.pciSubSystemId >> 16:04x}"
             nf = ctypes.c_uint(0)
             rc = _call(nv, "nvmlDeviceGetNumFans", h, ctypes.byref(nf))
@@ -93,7 +294,9 @@ def fans() -> int:
                 pw = f"power limit default {d.value / 1000:.0f} W, settable {lo.value / 1000:.0f}-{hi.value / 1000:.0f} W"
             t = ctypes.c_uint(0)
             temp = f"{t.value} C" if _call(nv, "nvmlDeviceGetTemperature", h, 0, ctypes.byref(t)) == 0 else "? C"
-            print(f"GPU {i}  {bus}  {name.value.decode(errors='replace')}  subsystem {sub}  {fan}  {pw}  {temp}")
+            where = _slot_of(bus, slots)
+            print(f"GPU {i}  {bus}" + (f" ({where})" if where else "")
+                  + f"  {name.value.decode(errors='replace')}  subsystem {sub}  {fan}  {pw}  {temp}")
     finally:
         nv.nvmlShutdown()
     return 0
@@ -359,13 +562,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="read-only hardware queries (standard library only)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fans", help="GPU fans, subsystem ids and power limits from NVML")
+    sub.add_parser("pcie", help="PCIe link error counters each GPU keeps (NVML)")
+    sub.add_parser("aer", help="PCIe error status of every slot's root port and device (root)")
+    sub.add_parser("sel", help="PCIe and power events in the BMC event log, PCIe events mapped to slots (root)")
     r = sub.add_parser("redfish", help="read-only Redfish queries to the BMC")
     r.add_argument("--host", default="", help="BMC address (asked on the terminal if not given)")
     r.add_argument("--user", default="", help="BMC user (asked on the terminal if not given)")
     r.add_argument("--password-env", default="", help="read the password from this environment variable")
     a = ap.parse_args(argv)
-    if a.cmd == "fans":
-        return fans()
+    if a.cmd in ("fans", "pcie", "aer", "sel"):
+        return {"fans": fans, "pcie": pcie, "aer": aer, "sel": sel}[a.cmd]()
     host = a.host or _ask("BMC address for Redfish (Enter skips the BMC queries): ")
     if not host:
         print("Redfish skipped (no BMC address)")
