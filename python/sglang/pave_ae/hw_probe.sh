@@ -107,7 +107,7 @@ EOF
   sec "Cards: model clues (the exact model is on the card's label)"
   run "lspci -nn -d 10de: | grep -E 'VGA|3D'; lspci -vnn -d 10de: | grep -E '^[0-9a-f]|Subsystem' | grep -B1 Subsystem | grep -v '^--' | head -n 40" 60
   if have nvidia-smi; then
-    run "nvidia-smi --query-gpu=index,pci.bus_id,name,vbios_version,inforom.img --format=csv"
+    run "nvidia-smi --query-gpu=index,pci.bus_id,uuid,name,vbios_version,inforom.img --format=csv"
     run "nvidia-smi -q | grep -E '^GPU 0000|Board ID|GPU Part Number|Board Part Number|Product Brand'" 80
   fi
   if have python3; then run "python3 -I '$HERE/hw_query.py' fans" 30; fi

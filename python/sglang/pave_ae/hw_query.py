@@ -91,6 +91,11 @@ def _gpus(nv):
         yield i, h, 0, bus
 
 
+def _uuid(nv, h) -> str:
+    buf = ctypes.create_string_buffer(96)
+    return buf.value.decode(errors="replace") if _call(nv, "nvmlDeviceGetUUID", h, buf, 96) == 0 else "?"
+
+
 def _slot_map() -> dict:
     """PCI bus (two hex digits) of the device in each slot -> slot name, from dmidecode -t 9 and sysfs (root only)."""
     try:
@@ -105,7 +110,8 @@ def _slot_map() -> dict:
         elif line.startswith("Bus Address:") and name:
             rp = line.split(":", 1)[1].strip()
             try:
-                kids = [k for k in os.listdir(f"/sys/bus/pci/devices/{rp}") if re.match(r"[0-9a-f]{4}:[0-9a-f]{2}:", k)]
+                kids = [k for k in os.listdir(f"/sys/bus/pci/devices/{rp}")
+                        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", k)]
             except OSError:
                 kids = []
             for k in kids:
@@ -167,7 +173,7 @@ def pcie() -> int:
                 else:
                     vals.append(f"{name}={'n/a' if r == 3 else 'noperm' if r == 4 else 'e' + str(r)}")
             where = _slot_of(bus, slots)
-            print(f"GPU {i}  {bus}" + (f"  ({where})" if where else "") + "  " + " ".join(vals))
+            print(f"GPU {i}  {bus}" + (f"  ({where})" if where else "") + f"  {_uuid(nv, h)[:12]}  " + " ".join(vals))
     finally:
         nv.nvmlShutdown()
     return 0
@@ -198,7 +204,8 @@ def aer() -> int:
     senders = []
     for name, rp in pairs:
         try:
-            kids = sorted(k for k in os.listdir(f"/sys/bus/pci/devices/{rp}") if re.match(r"[0-9a-f]{4}:", k))
+            kids = sorted(k for k in os.listdir(f"/sys/bus/pci/devices/{rp}")
+                          if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", k))
         except OSError:
             continue                                # no such root port (an unavailable slot)
         print(f"## {name}: root port {rp}, device {' '.join(kids) or 'none'}")
@@ -295,7 +302,7 @@ def fans() -> int:
             t = ctypes.c_uint(0)
             temp = f"{t.value} C" if _call(nv, "nvmlDeviceGetTemperature", h, 0, ctypes.byref(t)) == 0 else "? C"
             where = _slot_of(bus, slots)
-            print(f"GPU {i}  {bus}" + (f" ({where})" if where else "")
+            print(f"GPU {i}  {bus}" + (f" ({where})" if where else "") + f"  {_uuid(nv, h)}"
                   + f"  {name.value.decode(errors='replace')}  subsystem {sub}  {fan}  {pw}  {temp}")
     finally:
         nv.nvmlShutdown()
