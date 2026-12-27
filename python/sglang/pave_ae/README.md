@@ -134,6 +134,17 @@ Video: W21 480x832, 81 frames; W22 704x1280, 121 frames; 50 steps (cluster file 
    its failed GPU 6, .35 GPUs 4-7, four runs at 0.9x C0) after `python -m sglang.pave_ae.gpu_probe --gpus ...` on each
    node: CUDA's and nvidia-smi's GPU numbers must agree (a failed card can shift CUDA's numbering) and cards of one
    model should show the same matmul rate (locked clocks show up as a lower rate).
+   The 6 + 4 variant (`6p4`: .36 GPUs 0-5, .35 GPUs 4-7) is for a node with a card that fell off the bus but is still
+   listed by NVML (nvidia-smi: "Unable to determine the device handle"): CUDA then skips that card and renumbers the
+   cards after it, while NVML keeps their numbers, and SGLang asks NVML about the number in CUDA_VISIBLE_DEVICES, so
+   only the cards before the failed one stay usable. NCCL and SGLang's diffusion runtime also walk every GPU NVML lists
+   at start-up (the runtime now skips one it cannot read): `gpu_probe --gpus 0,1,2,3,4,5 --stack` checks that walk, the
+   SGLang import and an NCCL all-reduce on 1 and 2 GPUs before a run (`stack ok`). On 6 + 4 the HY_W21 flip adds only
+   4% at the long length (1840 tokens; 17% on 7 + 4), so PAVE does not flip there (simulator, any rate);
+   `plans/rtx5090_6p4_HY_W21_all6.csv` (case `cases/rtx5090_6p4`, 0.9x C0, about 4.2 h) still runs the other
+   policies' moves. Qwen-W22 on 6 + 4: `resolve solve --inputs <QW inputs> --pipeline QW_W22 --node
+   a100_40g-01=a100_40g:6 --node h100-01=h100:4 --templates PE_TP1_Only PE_TP2_Only DiT_VAE_Comb_SP1_Only
+   DiT_SP1_Only`, then `resolve menu`, `requests_gen --c0-from-profiles` and `checkplan --rate 0.7`.
    Order: Static, PAVE, Helix-style per pipeline first, then DynamoLLM-/Splitwise-style, Cornserve-style last.
    Every policy on a check cluster: after `resolve apply` run `resolve menu --inputs in74 --pipeline HY_W21 --sp
    assets/profiles/rtx5090_sp_HY_W21.json` (the plans Helix- and Cornserve-style pick from, solved on that cluster

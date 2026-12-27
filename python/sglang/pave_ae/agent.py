@@ -68,7 +68,10 @@ def gpu_numa_map() -> dict[int, int]:
         return {}
     m = {}
     for line in out.splitlines():
-        idx, bus = [x.strip() for x in line.split(",")]
+        p = [x.strip() for x in line.split(",")]
+        if len(p) != 2 or not p[0].isdigit():
+            continue                    # e.g. "Unable to determine the device handle for GPU6: ..." (a failed card)
+        idx, bus = p
         dom, rest = bus.split(":", 1)
         try:
             m[int(idx)] = int(open(f"/sys/bus/pci/devices/{dom[-4:].lower()}:{rest.lower()}/numa_node").read())

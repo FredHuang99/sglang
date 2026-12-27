@@ -47,7 +47,9 @@ def rows_for(pipeline: str, rate: float, seed: int, policies, note: str) -> list
                      "cum_hours_in_pipeline": round(cum, 2), "sim_scored_requests": s["scored_requests"],
                      "sim_attain_m5": round(s["attain_main"], 4), "sim_stop_s": round(stop, 1), "sim_flips": s["flips"],
                      "sim_latency_p50_s": round(s["latency_p50_s"], 1), "sim_latency_p99_s": round(s["latency_p99_s"], 1),
-                     "notes": f"{note} function check of every policy: {WHAT[pol]}"})
+                     "notes": f"{note} function check of every policy: {WHAT[pol]}"
+                              + ("" if pol in ("static_low", "helix") else
+                                 f" (simulator: {s['flips']} flip{'' if s['flips'] == 1 else 's'})")})
     return rows
 
 

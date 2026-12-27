@@ -6,13 +6,19 @@ diffusion runtime also asks NVML about GPU n. A failed card can break CUDA for p
 numbering of the cards after it; locked clocks or throttling show up as a lower rate than the other cards of the same
 model. A GPU already holding more than --busy-mib of memory (someone else's job) is not benchmarked.
 
-  python -m sglang.pave_ae.gpu_probe --gpus 0,1,2,3,4,5,7 [--seconds 3] [--size 8192]
+--stack adds the start-up steps every worker goes through, on the first GPUs that passed: NVML's list of all GPUs
+(NCCL and SGLang's diffusion runtime walk every GPU NVML lists, whatever CUDA_VISIBLE_DEVICES says, so a card that
+fell off the bus and is still listed can break them on the node's good cards too), the import of SGLang's diffusion
+platform, and an NCCL all-reduce on 1 and on 2 GPUs (diffusion workers start NCCL even on one GPU).
+
+  python -m sglang.pave_ae.gpu_probe --gpus 0,1,2,3,4,5,7 [--seconds 3] [--size 8192] [--stack]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -75,18 +81,137 @@ def child(index: int, size: int, seconds: float) -> dict:
     return {"ok": True, "name": p.name, "bus": bus, "tflops": 2 * size ** 3 * n / dt / 1e12, "sm": clock.get("sm", "?")}
 
 
-def run_child(k: int, a) -> dict:
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(k))
-    cmd = [sys.executable, "-m", f"{__package__}.gpu_probe", "--child", str(k), "--size", str(a.size),
-           "--seconds", str(a.seconds)]
+def child_import() -> dict:
+    """The import every SGLang diffusion process does first (it walks all GPUs NVML lists)."""
+    import importlib
+    m = importlib.import_module("sglang.multimodal_gen.runtime.platforms.cuda")
+    return {"ok": True, "platform": m.CudaPlatform.__name__}
+
+
+def child_nccl(rank: int, world: int, port: int) -> dict:
+    """Rank `rank` of an NCCL group of `world` GPUs, started the way the diffusion workers start it (device_id given:
+    the communicator is created at once), then one all-reduce."""
+    import torch
+    import torch.distributed as dist
+    if torch.cuda.device_count() < world:
+        return {"ok": False, "error": f"CUDA sees {torch.cuda.device_count()} device(s), {world} needed"}
+    torch.cuda.set_device(rank)
+    kw = dict(backend="nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
     try:
-        out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120 + 2 * a.seconds)
+        dist.init_process_group(**kw, device_id=torch.device(f"cuda:{rank}"))
+    except TypeError:                   # torch without device_id
+        dist.init_process_group(**kw)
+    t = torch.ones(1, device=f"cuda:{rank}")
+    dist.all_reduce(t)
+    torch.cuda.synchronize()
+    dist.destroy_process_group()
+    return {"ok": t.item() == world, "sum": t.item()}
+
+
+def _result(out: str, err: str) -> dict:
+    line = next((ln for ln in out.splitlines() if ln.startswith("PROBE_RESULT ")), None)
+    res = json.loads(line[len("PROBE_RESULT "):]) if line else \
+        {"ok": False, "error": (err.strip().splitlines() or ["no output"])[-1][:200]}
+    warn = [ln.strip() for ln in (out + "\n" + err).splitlines() if "NCCL WARN" in ln]
+    if warn and not res.get("ok"):
+        res["nccl_warn"] = warn[0].split("NCCL WARN", 1)[1].strip()[:200]
+    return res
+
+
+def _child_env(visible: str) -> dict:
+    return dict(os.environ, CUDA_VISIBLE_DEVICES=visible, CUDA_DEVICE_ORDER="PCI_BUS_ID", NCCL_DEBUG="WARN")
+
+
+def run_py(args: list, visible: str, timeout: float) -> dict:
+    cmd = [sys.executable, "-m", f"{__package__}.gpu_probe", *args]
+    try:
+        out = subprocess.run(cmd, env=_child_env(visible), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timed out"}
-    line = next((ln for ln in out.stdout.splitlines() if ln.startswith("PROBE_RESULT ")), None)
-    if line:
-        return json.loads(line[len("PROBE_RESULT "):])
-    return {"ok": False, "error": (out.stderr.strip().splitlines() or ["no output"])[-1][:200]}
+    return _result(out.stdout, out.stderr)
+
+
+def run_child(k: int, a) -> dict:
+    return run_py(["--child", str(k), "--size", str(a.size), "--seconds", str(a.seconds)], str(k), 120 + 2 * a.seconds)
+
+
+def free_port() -> int:
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        return sk.getsockname()[1]
+
+
+def run_nccl(gpus: list, timeout: float = 180.0) -> dict:
+    """One process per rank, each seeing all the group's GPUs (as a TP or SP group does)."""
+    port, vis = free_port(), ",".join(str(g) for g in gpus)
+    cmd = lambda r: [sys.executable, "-m", f"{__package__}.gpu_probe", "--child-nccl", str(r), str(len(gpus)), str(port)]
+    procs = [subprocess.Popen(cmd(r), env=_child_env(vis), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for r in range(len(gpus))]
+    res = []
+    for p in procs:
+        try:
+            out, err = p.communicate(timeout=timeout)
+            res.append(_result(out, err))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            res.append({"ok": False, "error": "timed out"})
+    bad = [r for r in res if not r.get("ok")]
+    return bad[0] if bad else res[0]
+
+
+def nvml_walk() -> dict:
+    """Every GPU NVML lists, walked the way NCCL and SGLang's diffusion runtime walk them at start-up."""
+    try:
+        import pynvml
+    except ImportError:
+        return {"error": "pynvml is not installed"}
+    try:
+        pynvml.nvmlInit()
+    except Exception as exc:
+        return {"error": f"nvmlInit fails ({exc})"}
+    try:
+        n, gpus = pynvml.nvmlDeviceGetCount(), {}
+        for i in range(n):
+            try:
+                bus = pynvml.nvmlDeviceGetPciInfo(pynvml.nvmlDeviceGetHandleByIndex(i)).busId
+                gpus[i] = {"ok": True, "bus": (bus.decode() if isinstance(bus, bytes) else bus).lower()[-12:]}
+            except Exception as exc:
+                gpus[i] = {"ok": False, "error": str(exc) or type(exc).__name__}
+        return {"count": n, "gpus": gpus}
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def _why(res: dict) -> str:
+    return res.get("nccl_warn") or res.get("error") or "failed"
+
+
+def stack_checks(good: list) -> None:
+    print("Start-up checks (one failed card can break these for every GPU of the node):", flush=True)
+    w = nvml_walk()
+    if "error" in w:
+        print(f"  NVML: {w['error']}", flush=True)
+    else:
+        bad = {i: g for i, g in w["gpus"].items() if not g["ok"]}
+        print(f"  NVML lists {w['count']} GPUs" + ("; all readable" if not bad else "; cannot read " + ", ".join(
+            f"GPU {i} ({g['error']})" for i, g in bad.items())), flush=True)
+    if not good:
+        print("  no GPU passed the matmul test: SGLang and NCCL checks skipped", flush=True)
+        return
+    imp = run_py(["--child-import"], str(good[0]), 300)
+    print(f"  SGLang diffusion import with CUDA_VISIBLE_DEVICES={good[0]}: "
+          + (f"ok ({imp.get('platform')})" if imp.get("ok") else f"FAILS ({_why(imp)})"), flush=True)
+    nccl_ok = []
+    for group in ([good[0]], good[:2]) if len(good) > 1 else ([good[0]],):
+        r = run_nccl(group)
+        nccl_ok.append(bool(r.get("ok")))
+        print(f"  NCCL all-reduce on GPU{'s' if len(group) > 1 else ''} {','.join(map(str, group))}: "
+              + ("ok" if r.get("ok") else f"FAILS ({_why(r)})"), flush=True)
+    print("stack ok" if imp.get("ok") and all(nccl_ok) else "stack FAILS", flush=True)
 
 
 def main(argv=None):
@@ -95,11 +220,16 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=3.0)
     ap.add_argument("--size", type=int, default=8192)
     ap.add_argument("--busy-mib", type=float, default=1024.0)
+    ap.add_argument("--stack", action="store_true", help="also check NVML's GPU list, the SGLang diffusion import and "
+                    "NCCL on the first GPUs that pass")
     ap.add_argument("--child", type=int, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--child-import", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--child-nccl", type=int, nargs=3, default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    if a.child is not None:
+    if a.child is not None or a.child_import or a.child_nccl:
         try:
-            res = child(a.child, a.size, a.seconds)
+            res = (child(a.child, a.size, a.seconds) if a.child is not None else child_import() if a.child_import
+                   else child_nccl(*a.child_nccl))
         except Exception as exc:
             res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"}
         print("PROBE_RESULT " + json.dumps(res), flush=True)
@@ -109,6 +239,7 @@ def main(argv=None):
     print(f"nvidia-smi reads {len(smi)} GPUs: {sorted(smi)}. One process per GPU with CUDA_VISIBLE_DEVICES=<n>, "
           f"bf16 {a.size}x{a.size} matmul for {a.seconds:g} s:")
     by_bus = {row["bus"]: j for j, row in smi.items()}
+    good = []
     for k in wanted:
         r = smi.get(k)
         if r is None:                   # a failed card: where does CUDA's number k land now?
@@ -132,6 +263,9 @@ def main(argv=None):
             same = "same card" if res.get("bus") else "card not checked (old torch)"
             print(f"  GPU {k}: {res['tflops']:6.1f} TFLOPS, SM clock under load {res['sm']} MHz (max {r['max_sm_mhz']} MHz, "
                   f"power limit {r['power_limit_w']} W), {same}", flush=True)
+            good.append(k)
+    if a.stack:
+        stack_checks(good)
 
 
 if __name__ == "__main__":

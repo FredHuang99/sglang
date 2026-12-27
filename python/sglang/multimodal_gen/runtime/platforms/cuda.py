@@ -472,7 +472,14 @@ class NvmlCudaPlatform(CudaPlatformBase):
     def log_warnings(cls) -> None:
         device_ids: int = pynvml.nvmlDeviceGetCount()
         if device_ids > 1:
-            device_names = [cls._get_physical_device_name(i) for i in range(device_ids)]
+            device_names = []
+            for i in range(device_ids):
+                # A GPU that fell off the bus stays in NVML's count but has no handle; this check is only a
+                # warning, so skip that GPU instead of failing the import for the GPUs this process uses.
+                try:
+                    device_names.append(cls._get_physical_device_name(i))
+                except Exception as exc:
+                    logger.warning("NVML cannot read GPU %d (%s); skipped in the device check", i, exc)
             if (
                 len(set(device_names)) > 1
                 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"
