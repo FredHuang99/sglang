@@ -1711,6 +1711,53 @@ class DeepseekV2MoE(nn.Module):
             and not skip_shared_experts
             and self._can_overlap_deferred_shared(hidden_states)
         )
+        # PaceGC v4 hook: zero-profile Green Context spatial partitioning for
+        # heterogeneous MoE (routed experts || shared experts) in SGLang.
+        from sglang.srt.layers.attention.pacegc_bridge import (
+            get_pacegc_mode,
+            get_sglang_pacegc_bridge,
+        )
+        _pacegc_mode = get_pacegc_mode()
+        if (
+            _pacegc_mode != "off"
+            and not skip_shared_experts
+            and self.shared_experts is not None
+            and hidden_states.shape[0] > 0
+            and not self._fuse_shared_experts_inside_sbo
+            and not self._enable_a2a_moe
+            and not torch.compiler.is_compiling()
+        ):
+            _pgc = get_sglang_pacegc_bridge(hidden_states.device.index)
+            if _pgc.available:
+                _routed_fn = (
+                    (lambda: self.experts(hidden_states, topk_output, pre_quant_input=pre_quant_input))
+                    if pre_quant_input is not None
+                    else (lambda: self.experts(hidden_states, topk_output))
+                )
+                _shared_fn = lambda: self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
+                final_hidden_states, shared_output = _pgc.run_dual_branch(
+                    _routed_fn, _shared_fn, is_moe_pair=True, m_tokens=hidden_states.shape[0]
+                )
+                if return_moe_output or leave_output_sum:
+                    return MoEOutput(
+                        routed=final_hidden_states,
+                        shared=shared_output,
+                        experts=self.experts,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                        shared_is_replicated=self._shared_expert_tp1,
+                    )
+                final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                    self.experts,
+                    final_hidden_states,
+                    None if self._shared_expert_tp1 else shared_output,
+                    self.routed_scaling_factor,
+                )
+                return self._finalize_normal_output(final_hidden_states, shared_output)
+
         if overlap_deferred_shared:
             capturing = torch.cuda.is_current_stream_capturing()
             self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
